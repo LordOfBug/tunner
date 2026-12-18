@@ -491,7 +491,16 @@ pub async fn run_stream(conn_id: u32, socket: TcpStream, rx: StreamReceiver, ses
             .send(Block::new_control(conn_id, CODE_ABORT))
             .await;
     }
-    info!("Connection {:08x} terminated ({:?}).", conn_id, end);
+    
+    // Log graceful closes as DEBUG, errors as INFO
+    match end {
+        StreamEnd::Graceful => {
+            debug!("Connection {:08x} terminated ({:?}).", conn_id, end);
+        }
+        _ => {
+            info!("Connection {:08x} terminated ({:?}).", conn_id, end);
+        }
+    }
 }
 
 async fn stream_loop<R, W>(

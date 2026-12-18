@@ -117,7 +117,7 @@ async fn establish_tunnel(
     let tcp_stream = TcpStream::connect(&full_addr).await?;
     configure_tunnel_socket(&tcp_stream);
     let tcp_stream = MonitoredTcpStream::new(tcp_stream, Arc::clone(metrics));
-    info!("Connected TCP to tunnel server at {}", full_addr);
+    debug!("Connected TCP to tunnel server at {}", full_addr);
 
     if use_tls {
         let connector = build_client_connector(
@@ -128,7 +128,7 @@ async fn establish_tunnel(
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
         let server_name = make_server_name(server_addr);
         let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
-        info!("TLS 1.3 handshake completed with {}", full_addr);
+        debug!("TLS 1.3 handshake completed with {}", full_addr);
 
         if let Some(ref path) = args.ws_path {
             let ws_stream =
@@ -137,13 +137,13 @@ async fn establish_tunnel(
         } else {
             match client_authenticate(&mut tls_stream, candidate_keys).await {
                 Ok(Some(matched)) => {
-                    info!(
+                    debug!(
                         "SSH key authentication succeeded using {}",
                         matched.display()
                     );
                 }
                 Ok(None) => {
-                    info!("Server does not require SSH key authentication.");
+                    debug!("Server does not require SSH key authentication.");
                 }
                 Err(e) => {
                     return Err(format!("SSH key authentication failed: {}", e).into());
@@ -172,7 +172,7 @@ fn spawn_noise_task(
         let target_bytes = ((min_rate * base_tick_ms) / 1000).max(1);
         let code = if echo { CODE_ECHO } else { CODE_NOISE };
 
-        info!(
+        debug!(
             "Noise generator active: target ~{} bytes every ~{} ms (with jitter)",
             target_bytes, base_tick_ms
         );
@@ -259,14 +259,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut keys = Vec::new();
         for path in &args.key {
             let k = load_private_key(Path::new(path), args.passphrase.as_deref())?;
-            info!("Loaded SSH private key from {}", path);
+            debug!("Loaded SSH private key from {}", path);
             keys.push((PathBuf::from(path), k));
         }
         keys
     } else if want_keys {
         let keys = discover_default_keys(args.passphrase.as_deref());
         if !keys.is_empty() {
-            info!(
+            debug!(
                 "Auto-discovered {} SSH private key(s) from ~/.ssh/",
                 keys.len()
             );
@@ -276,34 +276,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec::new()
     });
 
-    info!("Starting Tunner Client...");
-    info!("Local listen address: {}:{}", args.interface, args.listen);
+    info!("Starting Tunner Client on {}:{}", args.interface, args.listen);
     
     if use_multi_server {
         info!(
-            "Multi-server mode: {} candidates, auto-switch={}",
+            "Multi-server pool: {} candidates (auto-switch: {}, probe: {}s, threshold: {}%)",
             server_addresses.len(),
-            !args.disable_auto_switch
+            !args.disable_auto_switch,
+            args.probe_interval,
+            args.switch_threshold
         );
         for (idx, addr) in server_addresses.iter().enumerate() {
-            info!("  [{}] {}:{}", idx + 1, addr, args.remote_port);
+            debug!("  [{}] {}:{}", idx + 1, addr, args.remote_port);
         }
     } else {
-        info!(
-            "Single-server mode: {}:{}",
-            server_addresses[0], args.remote_port
-        );
+        info!("Single-server: {}:{}", server_addresses[0], args.remote_port);
     }
     
-    info!(
-        "Transport: TLS={}, WS={:?}, candidate-keys={}",
+    debug!(
+        "Transport: TLS={}, WS={:?}, keys={}, rate={}B/s, keepalive={}s",
         use_tls,
         args.ws_path,
-        candidate_keys.len()
-    );
-    info!(
-        "Min rate floor: {} bytes/s, echo requested: {}, keepalive: {}s",
-        min_rate, args.echo, args.keepalive
+        candidate_keys.len(),
+        min_rate,
+        args.keepalive
     );
 
     let metrics = Metrics::new();
@@ -325,8 +321,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             auto_switch_enabled: !args.disable_auto_switch,
         };
         let pool = ServerPool::new(server_addresses.clone(), pool_config);
-        info!(
-            "Server pool configured: probe_interval={}s, switch_threshold={}%, hysteresis={}%",
+        debug!(
+            "Pool config: probe={}s, threshold={}%, hysteresis={}%",
             args.probe_interval, args.switch_threshold, args.switch_hysteresis
         );
         Some(Arc::new(Mutex::new(pool)))
@@ -380,7 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Bind local listener once
     let local_addr = format!("{}:{}", args.interface, args.listen);
     let listener = TcpListener::bind(&local_addr).await?;
-    info!("Tunnel client listening on {}", local_addr);
+    info!("✓ Tunnel ready, listening on {}", local_addr);
 
     if let Some(tsdb_cfg) = TsdbConfig::resolve(
         args.tsdb_url.as_deref(),
@@ -695,7 +691,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let conn_id = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
-        info!("Accepted connection {:08x} from {}", conn_id, peer_addr);
+        debug!("Accepted connection {:08x} from {}", conn_id, peer_addr);
 
         let rx = session.register(conn_id);
         tokio::spawn(async move {

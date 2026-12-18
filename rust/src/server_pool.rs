@@ -327,7 +327,7 @@ impl ServerPool {
         if let Some(idx) = self.servers.iter().position(|s| s.address == address) {
             self.current_index = Some(idx);
             self.current_server_start = Some(Instant::now());
-            info!("Active server set to: {} (score: {:.3})", address, self.servers[idx].score());
+            debug!("Active server: {} (score: {:.3})", address, self.servers[idx].score());
             return true;
         }
         false
@@ -348,8 +348,8 @@ impl ServerPool {
     pub fn record_connect(&mut self, address: &str, handshake_ms: u64) {
         if let Some(server) = self.servers.iter_mut().find(|s| s.address == address) {
             server.record_connect(handshake_ms);
-            info!(
-                "Connection successful: {} (handshake: {}ms, score: {:.3})",
+            debug!(
+                "Connected: {} (handshake: {}ms, score: {:.3})",
                 address, handshake_ms, server.score()
             );
         }
@@ -370,8 +370,8 @@ impl ServerPool {
                 .map(|start| start.elapsed())
                 .unwrap_or(Duration::ZERO);
             server.record_disconnect(uptime);
-            info!(
-                "Disconnected from {} (uptime: {}s, score: {:.3})",
+            debug!(
+                "Disconnected: {} (uptime: {}s, score: {:.3})",
                 address, uptime.as_secs(), server.score()
             );
         }
