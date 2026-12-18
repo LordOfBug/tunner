@@ -14,6 +14,8 @@ use tunner::{
     metrics::{spawn_tsdb_reporter, Metrics, MonitoredTcpStream, TsdbConfig},
     mux::{run_stream, run_tunnel, BlockHandler, BoxedIo, Keepalive, Session, STREAM_READ_BUF},
     parse_rate,
+    prober::probe_server,
+    server_pool::{PoolConfig, ServerPool},
     tls::{build_client_connector, make_server_name},
     ws::ws_client_connect,
     Block, NoiseSource, CODE_ECHO, CODE_NOISE, CODE_START,
@@ -28,8 +30,11 @@ struct Args {
     #[arg(short = 'l', long, default_value_t = 8080)]
     listen: u16,
 
-    #[arg(help = "Remote tunnel server address")]
-    server: String,
+    #[arg(help = "Remote tunnel server address (or use --servers for multiple)")]
+    server: Option<String>,
+    
+    #[arg(short = 's', long = "servers", help = "Multiple server addresses (comma-separated or repeated flag)")]
+    servers: Vec<String>,
 
     #[arg(short = 'r', long = "remote-port", default_value_t = 8080)]
     remote_port: u16,
@@ -78,6 +83,22 @@ struct Args {
 
     #[arg(long = "tsdb-interval", help = "TSDB push interval in seconds (default: 15)")]
     tsdb_interval: Option<u64>,
+    
+    // Multi-server pool configuration
+    #[arg(long = "probe-interval", default_value_t = 60, help = "Background probe interval in seconds for inactive servers")]
+    probe_interval: u64,
+    
+    #[arg(long = "switch-threshold", default_value_t = 20, help = "Min improvement percentage to trigger server switch")]
+    switch_threshold: u32,
+    
+    #[arg(long = "switch-hysteresis", default_value_t = 15, help = "Bonus percentage for current server to prevent flapping")]
+    switch_hysteresis: u32,
+    
+    #[arg(long = "rtt-history-size", default_value_t = 10, help = "Number of RTT samples to track per server")]
+    rtt_history_size: usize,
+    
+    #[arg(long = "disable-auto-switch", default_value_t = false, help = "Disable automatic server switching")]
+    disable_auto_switch: bool,
 }
 
 static CONN_COUNTER: AtomicU32 = AtomicU32::new(1);
@@ -87,15 +108,16 @@ impl BlockHandler for ClientHandler {}
 
 async fn establish_tunnel(
     args: &Args,
+    server_addr: &str,
     use_tls: bool,
     candidate_keys: &[(PathBuf, PrivateKey)],
     metrics: &Arc<Metrics>,
 ) -> Result<BoxedIo, Box<dyn std::error::Error + Send + Sync>> {
-    let server_addr = format!("{}:{}", args.server, args.remote_port);
-    let tcp_stream = TcpStream::connect(&server_addr).await?;
+    let full_addr = format!("{}:{}", server_addr, args.remote_port);
+    let tcp_stream = TcpStream::connect(&full_addr).await?;
     configure_tunnel_socket(&tcp_stream);
     let tcp_stream = MonitoredTcpStream::new(tcp_stream, Arc::clone(metrics));
-    info!("Connected TCP to tunnel server at {}", server_addr);
+    info!("Connected TCP to tunnel server at {}", full_addr);
 
     if use_tls {
         let connector = build_client_connector(
@@ -104,13 +126,13 @@ async fn establish_tunnel(
             args.tls_insecure,
         )
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-        let server_name = make_server_name(&args.server);
+        let server_name = make_server_name(server_addr);
         let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
-        info!("TLS 1.3 handshake completed with {}", server_addr);
+        info!("TLS 1.3 handshake completed with {}", full_addr);
 
         if let Some(ref path) = args.ws_path {
             let ws_stream =
-                ws_client_connect(tls_stream, &args.server, path, candidate_keys).await?;
+                ws_client_connect(tls_stream, server_addr, path, candidate_keys).await?;
             Ok(Box::new(ws_stream))
         } else {
             match client_authenticate(&mut tls_stream, candidate_keys).await {
@@ -130,7 +152,7 @@ async fn establish_tunnel(
             Ok(Box::new(tls_stream))
         }
     } else if let Some(ref path) = args.ws_path {
-        let ws_stream = ws_client_connect(tcp_stream, &args.server, path, candidate_keys).await?;
+        let ws_stream = ws_client_connect(tcp_stream, server_addr, path, candidate_keys).await?;
         Ok(Box::new(ws_stream))
     } else {
         Ok(Box::new(tcp_stream))
@@ -205,6 +227,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Arc::new(Args::parse());
     let min_rate = parse_rate(&args.min_rate);
 
+    // Parse server addresses (backward compatible)
+    let server_addresses: Vec<String> = if !args.servers.is_empty() {
+        // Use --servers flag (can be comma-separated or repeated)
+        args.servers
+            .iter()
+            .flat_map(|s| s.split(',').map(|addr| addr.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if let Some(ref server) = args.server {
+        // Use positional server argument (backward compatibility)
+        vec![server.clone()]
+    } else {
+        return Err("No server address provided. Use positional arg or --servers flag".into());
+    };
+
+    if server_addresses.is_empty() {
+        return Err("No valid server addresses provided".into());
+    }
+
+    let use_multi_server = server_addresses.len() > 1;
+    
     let use_tls = args.tls
         || (!args.key.is_empty() && args.ws_path.is_none())
         || args.tls_ca.is_some()
@@ -235,10 +278,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Starting Tunner Client...");
     info!("Local listen address: {}:{}", args.interface, args.listen);
+    
+    if use_multi_server {
+        info!(
+            "Multi-server mode: {} candidates, auto-switch={}",
+            server_addresses.len(),
+            !args.disable_auto_switch
+        );
+        for (idx, addr) in server_addresses.iter().enumerate() {
+            info!("  [{}] {}:{}", idx + 1, addr, args.remote_port);
+        }
+    } else {
+        info!(
+            "Single-server mode: {}:{}",
+            server_addresses[0], args.remote_port
+        );
+    }
+    
     info!(
-        "Remote tunnel server: {}:{} (TLS={}, WS={:?}, candidate-keys={})",
-        args.server,
-        args.remote_port,
+        "Transport: TLS={}, WS={:?}, candidate-keys={}",
         use_tls,
         args.ws_path,
         candidate_keys.len()
@@ -256,18 +314,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (false, false) => "tcp",
     };
 
-    // 1. Establish initial tunnel connection before binding local port so auth/config errors fail fast
+    // Create server pool if multi-server mode
+    let server_pool: Option<Arc<Mutex<ServerPool>>> = if use_multi_server {
+        let pool_config = PoolConfig {
+            rtt_history_size: args.rtt_history_size,
+            switch_threshold_pct: args.switch_threshold,
+            hysteresis_bonus_pct: args.switch_hysteresis,
+            probe_interval: Duration::from_secs(args.probe_interval),
+            probe_timeout: Duration::from_secs(5),
+            auto_switch_enabled: !args.disable_auto_switch,
+        };
+        let pool = ServerPool::new(server_addresses.clone(), pool_config);
+        info!(
+            "Server pool configured: probe_interval={}s, switch_threshold={}%, hysteresis={}%",
+            args.probe_interval, args.switch_threshold, args.switch_hysteresis
+        );
+        Some(Arc::new(Mutex::new(pool)))
+    } else {
+        None
+    };
+
+    // 1. Establish initial tunnel connection before binding local port
+    let initial_server = if let Some(ref pool) = server_pool {
+        let best = pool.lock().unwrap().get_best_server()
+            .map(|s| s.address.clone())
+            .unwrap_or_else(|| server_addresses[0].clone());
+        best
+    } else {
+        server_addresses[0].clone()
+    };
+
     let hs_start = Instant::now();
-    let initial_stream = establish_tunnel(&args, use_tls, &candidate_keys, &metrics)
+    let initial_stream = establish_tunnel(&args, &initial_server, use_tls, &candidate_keys, &metrics)
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    let handshake_ms = hs_start.elapsed().as_millis() as u64;
+    
     metrics
         .handshake_last_ms
-        .store(hs_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        .store(handshake_ms, Ordering::Relaxed);
     metrics.log_event(
         "info",
-        format!("connected to {}:{} ({})", args.server, args.remote_port, transport_mode),
+        format!("connected to {}:{} ({})", initial_server, args.remote_port, transport_mode),
     );
+
+    // Record initial connection in pool
+    if let Some(ref pool) = server_pool {
+        let mut p = pool.lock().unwrap();
+        p.record_connect(&initial_server, handshake_ms);
+        p.set_current(&initial_server);
+    }
 
     let noise_source = if min_rate > 0 {
         Some(Arc::new(NoiseSource::new(args.noise_file.as_deref())))
@@ -278,9 +374,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (initial_session, initial_io) = Session::new_with_metrics(Arc::clone(&metrics));
     let active_session: Arc<Mutex<Option<Session>>> =
         Arc::new(Mutex::new(Some(initial_session.clone())));
+    let current_server: Arc<Mutex<String>> = Arc::new(Mutex::new(initial_server.clone()));
     let (fatal_tx, mut fatal_rx) = watch::channel(false);
 
-    // 2. Bind local listener once; initial_session is already active before bind completes
+    // 2. Bind local listener once
     let local_addr = format!("{}:{}", args.interface, args.listen);
     let listener = TcpListener::bind(&local_addr).await?;
     info!("Tunnel client listening on {}", local_addr);
@@ -291,8 +388,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.tsdb_interval,
     ) {
         let route_label = match args.ws_path.as_deref() {
-            Some(p) => format!("{}{}", args.server, tunner::ws::normalize_ws_path(p)),
-            None => format!("{}:{}", args.server, args.remote_port),
+            Some(p) => format!("{}{}", initial_server, tunner::ws::normalize_ws_path(p)),
+            None => format!("{}:{}", initial_server, args.remote_port),
         };
         spawn_tsdb_reporter(
             tsdb_cfg,
@@ -304,58 +401,136 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 3. Spawn tunnel supervisor (manages current tunnel session + auto-reconnect)
+    // 3. Spawn background prober for multi-server mode
+    if let Some(ref pool) = server_pool {
+        let pool_clone = Arc::clone(pool);
+        let metrics_clone = Arc::clone(&metrics);
+        let args_clone = Arc::clone(&args);
+        
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(args_clone.probe_interval));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // Skip first immediate tick
+            
+            loop {
+                interval.tick().await;
+                
+                let addresses_to_probe = pool_clone.lock().unwrap().servers_needing_probe();
+                
+                for address in addresses_to_probe {
+                    let result = probe_server(
+                        &address,
+                        args_clone.remote_port,
+                        use_tls,
+                        args_clone.tls_insecure,
+                        Duration::from_secs(5),
+                    ).await;
+                    
+                    pool_clone.lock().unwrap().record_probe(&result);
+                }
+                
+                // Update TSDB with pool stats
+                let stats = pool_clone.lock().unwrap().get_stats();
+                metrics_clone.update_server_pool_stats(stats);
+            }
+        });
+    }
+
+    // 4. Spawn RTT collector for active tunnel (feeds server pool)
+    if let Some(ref pool) = server_pool {
+        let pool_clone = Arc::clone(pool);
+        let metrics_clone = Arc::clone(&metrics);
+        let current_server_clone = Arc::clone(&current_server);
+        
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut last_rtt_count = 0u64;
+            
+            loop {
+                interval.tick().await;
+                
+                let rtt_count = metrics_clone.rtt_count.load(Ordering::Relaxed);
+                if rtt_count > last_rtt_count {
+                    let rtt_us = metrics_clone.rtt_last_us.load(Ordering::Relaxed);
+                    let rtt_ms = (rtt_us / 1000) as u64;
+                    let server = current_server_clone.lock().unwrap().clone();
+                    pool_clone.lock().unwrap().record_rtt(&server, rtt_ms);
+                    last_rtt_count = rtt_count;
+                }
+            }
+        });
+    }
+
+    // 5. Spawn tunnel supervisor with optional server switching
     let sup_args = Arc::clone(&args);
     let sup_keys = Arc::clone(&candidate_keys);
     let sup_session = Arc::clone(&active_session);
     let sup_metrics = Arc::clone(&metrics);
+    let sup_pool = server_pool.clone();
+    let sup_current_server = Arc::clone(&current_server);
     let keepalive = Keepalive::from_secs(args.keepalive);
 
     tokio::spawn(async move {
-        let mut current_stream = Some((initial_stream, initial_session, initial_io));
+        let mut current_stream = Some((initial_stream, initial_session, initial_io, initial_server));
         let mut backoff_secs = 1u64;
 
         loop {
-            let (stream, session, io) = match current_stream.take() {
+            let (stream, session, io, server_addr) = match current_stream.take() {
                 Some(initial) => {
                     backoff_secs = 1;
                     initial
                 }
                 None => {
+                    // Select best server for reconnection
+                    let target_server = if let Some(ref pool) = sup_pool {
+                        pool.lock().unwrap()
+                            .get_best_server()
+                            .map(|s| s.address.clone())
+                            .unwrap_or_else(|| server_addresses[0].clone())
+                    } else {
+                        server_addresses[0].clone()
+                    };
+
                     let hs_t0 = Instant::now();
-                    match establish_tunnel(&sup_args, use_tls, &sup_keys, &sup_metrics).await {
+                    match establish_tunnel(&sup_args, &target_server, use_tls, &sup_keys, &sup_metrics).await {
                         Ok(s) => {
-                            info!(
-                                "Reconnected tunnel to {}:{}",
-                                sup_args.server, sup_args.remote_port
-                            );
+                            let hs_ms = hs_t0.elapsed().as_millis() as u64;
+                            info!("Reconnected tunnel to {}:{} ({}ms)", target_server, sup_args.remote_port, hs_ms);
+                            
                             sup_metrics
                                 .handshake_last_ms
-                                .store(hs_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                .store(hs_ms, Ordering::Relaxed);
                             sup_metrics
                                 .tunnel_reconnects_total
                                 .fetch_add(1, Ordering::Relaxed);
                             sup_metrics.log_event(
                                 "info",
-                                format!("reconnected to {}:{}", sup_args.server, sup_args.remote_port),
+                                format!("reconnected to {}:{}", target_server, sup_args.remote_port),
                             );
+                            
+                            if let Some(ref pool) = sup_pool {
+                                let mut p = pool.lock().unwrap();
+                                p.record_connect(&target_server, hs_ms);
+                                p.set_current(&target_server);
+                            }
+                            *sup_current_server.lock().unwrap() = target_server.clone();
+                            
                             backoff_secs = 1;
-                            let (sess, sess_io) =
-                                Session::new_with_metrics(Arc::clone(&sup_metrics));
+                            let (sess, sess_io) = Session::new_with_metrics(Arc::clone(&sup_metrics));
                             *sup_session.lock().unwrap() = Some(sess.clone());
-                            (s, sess, sess_io)
+                            (s, sess, sess_io, target_server)
                         }
                         Err(e) => {
+                            if let Some(ref pool) = sup_pool {
+                                pool.lock().unwrap().record_failure(&target_server);
+                            }
+                            
                             let jitter_ms = rand::thread_rng().gen_range(0..500);
-                            warn!(
-                                "Reconnect failed ({}); retrying in ~{}s...",
-                                e, backoff_secs
-                            );
+                            warn!("Reconnect failed to {} ({}); retrying in ~{}s...", target_server, e, backoff_secs);
                             sup_metrics.log_event("warn", format!("reconnect failed: {}", e));
                             tokio::time::sleep(
                                 Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms),
-                            )
-                            .await;
+                            ).await;
                             backoff_secs = (backoff_secs * 2).min(30);
                             continue;
                         }
@@ -376,6 +551,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
+            // Spawn switch evaluator if multi-server
+            let switch_handle = if let Some(ref pool) = sup_pool {
+                let pool_clone = Arc::clone(pool);
+                let session_arc = Arc::clone(&sup_session);
+                let metrics_clone = Arc::clone(&sup_metrics);
+                let args_clone = Arc::clone(&sup_args);
+                let keys_clone = Arc::clone(&sup_keys);
+                let current_srv = Arc::clone(&sup_current_server);
+                
+                Some(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    interval.tick().await; // Skip first tick
+                    
+                    loop {
+                        interval.tick().await;
+                        
+                        // Check if we should switch (release lock immediately)
+                        let decision = {
+                            let mut pool = pool_clone.lock().unwrap();
+                            pool.should_switch()
+                        };
+                        
+                        if let Some(decision) = decision {
+                            let current = pool_clone.lock().unwrap().current_server().map(|s| s.to_string());
+                            
+                            info!("🔄 Switching server: {}", decision.reason);
+                            info!(
+                                "   Current: {} (score: {:.3}) → New: {} (score: {:.3})",
+                                current.as_deref().unwrap_or("unknown"),
+                                decision.current_score,
+                                decision.new_server,
+                                decision.new_score
+                            );
+                            
+                            // Establish new tunnel
+                            let switch_start = Instant::now();
+                            match establish_tunnel(&args_clone, &decision.new_server, use_tls, &keys_clone, &metrics_clone).await {
+                                Ok(new_stream) => {
+                                    let switch_ms = switch_start.elapsed().as_millis();
+                                    let (new_sess, new_io) = Session::new_with_metrics(Arc::clone(&metrics_clone));
+                                    
+                                    // Atomic session swap
+                                    {
+                                        let mut guard = session_arc.lock().unwrap();
+                                        guard.replace(new_sess.clone());
+                                    }
+                                    
+                                    *current_srv.lock().unwrap() = decision.new_server.clone();
+                                    pool_clone.lock().unwrap().set_current(&decision.new_server);
+                                    
+                                    info!("✓ Switch complete in {}ms, new session active", switch_ms);
+                                    metrics_clone.log_event("info", format!("switched to {}", decision.new_server));
+                                    
+                                    // Start the new tunnel in the background
+                                    let args_for_tunnel = Arc::clone(&args_clone);
+                                    tokio::spawn(async move {
+                                        let _ = run_tunnel(
+                                            new_stream,
+                                            new_sess,
+                                            new_io,
+                                            ClientHandler,
+                                            Keepalive::from_secs(args_for_tunnel.keepalive),
+                                            None, // No noise for switched tunnels
+                                        ).await;
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!("Switch to {} failed: {}", decision.new_server, e);
+                                    pool_clone.lock().unwrap().record_failure(&decision.new_server);
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
             let reason = run_tunnel(
                 stream,
                 session,
@@ -386,8 +639,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await;
 
+            if let Some(handle) = switch_handle {
+                handle.abort();
+            }
             let _ = noise_stop_tx.send(true);
             *sup_session.lock().unwrap() = None;
+            
+            // Record disconnect in pool
+            if let Some(ref pool) = sup_pool {
+                pool.lock().unwrap().record_disconnect(&server_addr);
+            }
+            
             sup_metrics.log_event("warn", format!("tunnel disconnected: {}", reason));
 
             if sup_args.no_reconnect {
@@ -401,7 +663,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 4. Accept local connections and multiplex onto the current active session
+    // 6. Accept local connections and multiplex onto the current active session
     loop {
         let (socket, peer_addr) = tokio::select! {
             res = listener.accept() => {

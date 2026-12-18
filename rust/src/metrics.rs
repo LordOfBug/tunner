@@ -284,6 +284,8 @@ pub struct Metrics {
     pub tcp_loss_retrans_units: AtomicU64,
     pub tcp_loss_sent_units: AtomicU64,
     logs: Mutex<Vec<(u64, &'static str, String)>>,
+    // Server pool telemetry (optional, used by multi-server client)
+    pub server_pool_stats: Mutex<Option<crate::server_pool::PoolStats>>,
 }
 
 impl Metrics {
@@ -318,6 +320,7 @@ impl Metrics {
             tcp_loss_retrans_units: AtomicU64::new(0),
             tcp_loss_sent_units: AtomicU64::new(0),
             logs: Mutex::new(Vec::new()),
+            server_pool_stats: Mutex::new(None),
         })
     }
 
@@ -346,6 +349,11 @@ impl Metrics {
         atomic_max(&self.rtt_max_us, rtt_us);
         self.rtt_sum_us.fetch_add(rtt_us, Ordering::Relaxed);
         self.rtt_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Update server pool statistics for telemetry
+    pub fn update_server_pool_stats(&self, stats: crate::server_pool::PoolStats) {
+        *self.server_pool_stats.lock().unwrap() = Some(stats);
     }
 
     pub fn record_backend_connect(&self, elapsed: Duration, ok: bool) {
@@ -589,6 +597,43 @@ fn build_push_payload(
             name, ts_ms, val
         ));
     }
+    
+    // Add server pool metrics if available
+    if let Some(pool_stats) = metrics.server_pool_stats.lock().unwrap().as_ref() {
+        for server_stat in &pool_stats.servers {
+            let server_label = server_stat.address.replace('.', "_").replace(':', "_");
+            let is_active = if server_stat.is_active { 1.0 } else { 0.0 };
+            
+            let pool_metrics: &[(&str, f64)] = &[
+                (&format!("tunner_server_active_{}", server_label), is_active),
+                (&format!("tunner_server_rtt_ms_{}", server_label), server_stat.avg_rtt_ms),
+                (&format!("tunner_server_jitter_{}", server_label), server_stat.rtt_jitter),
+                (&format!("tunner_server_health_{}", server_label), server_stat.health_score),
+                (&format!("tunner_server_uptime_s_{}", server_label), server_stat.uptime_seconds as f64),
+            ];
+            
+            for (name, val) in pool_metrics {
+                json.push_str(&format!(
+                    ",{{\"name\":\"{}\",\"kind\":\"gauge\",\"points\":[[{},{:.3}]]}}",
+                    name, ts_ms, val
+                ));
+            }
+            
+            let pool_counters: &[(&str, u64)] = &[
+                (&format!("tunner_server_connect_attempts_{}", server_label), server_stat.connect_attempts as u64),
+                (&format!("tunner_server_connect_failures_{}", server_label), server_stat.connect_failures as u64),
+                (&format!("tunner_server_disconnects_{}", server_label), server_stat.total_disconnects as u64),
+            ];
+            
+            for (name, val) in pool_counters {
+                json.push_str(&format!(
+                    ",{{\"name\":\"{}\",\"kind\":\"counter\",\"points\":[[{},{}]]}}",
+                    name, ts_ms, val
+                ));
+            }
+        }
+    }
+    
     json.push(']');
 
     if !logs.is_empty() {

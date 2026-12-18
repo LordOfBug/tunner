@@ -4,6 +4,8 @@ pub mod codec;
 pub mod metrics;
 pub mod mux;
 pub mod noise;
+pub mod prober;
+pub mod server_pool;
 pub mod tls;
 pub mod ws;
 
@@ -13,5 +15,7 @@ pub use codec::*;
 pub use metrics::*;
 pub use mux::*;
 pub use noise::*;
+pub use prober::*;
+pub use server_pool::*;
 pub use tls::*;
 pub use ws::*;
