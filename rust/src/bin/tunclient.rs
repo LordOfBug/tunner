@@ -1,5 +1,5 @@
 use clap::Parser;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use rand::Rng;
 use ssh_key::PrivateKey;
 use std::path::{Path, PathBuf};

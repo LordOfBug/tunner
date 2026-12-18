@@ -3,7 +3,7 @@
 //! Monitors latency, jitter, stability of multiple tunnel servers and automatically
 //! selects the best candidate. Telemetry is exported to TSDB for historical analysis.
 
-use log::{debug, info, warn};
+use log::{debug, warn};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
