@@ -403,19 +403,18 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     let has_shutdown = shutdown_rx.is_some();
 
     loop {
-        if let Some(ref rx) = shutdown_rx {
-            if *rx.borrow() {
-                return flush_remaining_and_close(
-                    &mut w,
-                    &mut ctrl_rx,
-                    &mut data_rx,
-                    &mut buf,
-                    real_bytes.as_ref(),
-                    &session_data_bytes,
-                    &metrics,
-                )
-                .await;
-            }
+        let shutdown_now = shutdown_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
+        if shutdown_now {
+            return flush_remaining_and_close(
+                &mut w,
+                &mut ctrl_rx,
+                &mut data_rx,
+                &mut buf,
+                real_bytes.as_ref(),
+                &session_data_bytes,
+                &metrics,
+            )
+            .await;
         }
         if !ctrl_open && !data_open {
             return Ok(false);

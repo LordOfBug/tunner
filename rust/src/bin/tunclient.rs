@@ -978,7 +978,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let (tunnel_shutdown_tx, tunnel_shutdown_rx) = watch::channel(false);
             let session_for_drain = session.clone();
-            let mut tunnel_handle = tokio::spawn(run_tunnel_with_shutdown(
+            let mut tunnel_handle = Some(tokio::spawn(run_tunnel_with_shutdown(
                 stream,
                 session,
                 io,
@@ -986,7 +986,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 keepalive,
                 Some(real_bytes),
                 Some(tunnel_shutdown_rx),
-            ));
+            )));
 
             let mut lifecycle_tick = tokio::time::interval(Duration::from_secs(1));
             lifecycle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -996,14 +996,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut entered_hibernation = false;
             let mut disconnect_reason = String::new();
 
-            loop {
+            'active: loop {
                 tokio::select! {
-                    res = &mut tunnel_handle => {
+                    res = tunnel_handle.as_mut().expect("active tunnel handle") => {
                         disconnect_reason = match res {
                             Ok(r) => r,
                             Err(e) => format!("tunnel task panicked/cancelled: {}", e),
                         };
-                        break;
+                        break 'active;
                     }
                     _ = lifecycle_tick.tick() => {}
                     _ = sup_notify.notified(), if use_multi_server => {}
@@ -1020,12 +1020,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         sup_session_tx.send_replace(None);
                         let _ = noise_stop_tx.send(true);
                         let _ = tunnel_shutdown_tx.send(true);
-                        let abort_handle = tunnel_handle.abort_handle();
-                        if tokio::time::timeout(Duration::from_secs(1), &mut tunnel_handle)
-                            .await
-                            .is_err()
-                        {
-                            abort_handle.abort();
+                        if let Some(mut handle) = tunnel_handle.take() {
+                            let abort_handle = handle.abort_handle();
+                            if tokio::time::timeout(Duration::from_secs(1), &mut handle)
+                                .await
+                                .is_err()
+                            {
+                                abort_handle.abort();
+                            }
                         }
                         info!(
                             "Tunnel idle for {}s; hibernating until next local connection (closed {})",
@@ -1042,7 +1044,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         hibernating = true;
                         entered_hibernation = true;
-                        break;
+                        break 'active;
                     }
                 }
 
@@ -1107,7 +1109,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     info!("Switching server from {}: {}", server_addr, reason);
                 }
 
-                let mut handoff_done = false;
                 for target in targets {
                     let switch_start = Instant::now();
                     match establish_tunnel(
@@ -1177,37 +1178,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // Stop noise on old tunnel and gracefully drain/close it in the background
                             let _ = noise_stop_tx.send(true);
                             let drain_idle_limit = Duration::from_secs(sup_args.idle_grace.max(15));
+                            let drain_session = session_for_drain.clone();
+                            let drain_shutdown_tx = tunnel_shutdown_tx.clone();
+                            let old_handle = tunnel_handle.take();
                             tokio::spawn(async move {
-                                if !urgent && session_for_drain.active_streams() > 0 {
+                                if !urgent && drain_session.active_streams() > 0 {
                                     let drain_start = Instant::now();
-                                    let mut last_bytes = session_for_drain.data_bytes();
+                                    let mut last_bytes = drain_session.data_bytes();
                                     let mut last_progress = Instant::now();
-                                    while session_for_drain.active_streams() > 0
+                                    while drain_session.active_streams() > 0
                                         && drain_start.elapsed() < ROTATE_DRAIN_MAX
                                         && last_progress.elapsed() < drain_idle_limit
                                     {
                                         tokio::time::sleep(Duration::from_millis(250)).await;
-                                        let cur = session_for_drain.data_bytes();
+                                        let cur = drain_session.data_bytes();
                                         if cur != last_bytes {
                                             last_bytes = cur;
                                             last_progress = Instant::now();
                                         }
                                     }
                                 }
-                                let _ = tunnel_shutdown_tx.send(true);
-                                let abort_handle = tunnel_handle.abort_handle();
-                                if tokio::time::timeout(GRACEFUL_CLOSE_TIMEOUT, &mut tunnel_handle)
-                                    .await
-                                    .is_err()
-                                {
-                                    abort_handle.abort();
+                                let _ = drain_shutdown_tx.send(true);
+                                if let Some(mut handle) = old_handle {
+                                    let abort_handle = handle.abort_handle();
+                                    if tokio::time::timeout(GRACEFUL_CLOSE_TIMEOUT, &mut handle)
+                                        .await
+                                        .is_err()
+                                    {
+                                        abort_handle.abort();
+                                    }
                                 }
                             });
 
                             current_stream = Some((new_stream, new_sess, new_io, target));
                             switched = true;
-                            handoff_done = true;
-                            break;
+                            break 'active;
                         }
                         Err(e) => {
                             warn!(
@@ -1225,9 +1230,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                if handoff_done {
-                    break;
-                }
                 if is_rotation {
                     rotate_retry_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
                 }
@@ -1301,15 +1303,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut conn_fatal_rx = fatal_rx.clone();
 
         tokio::spawn(async move {
-            let session = match sess_rx.borrow().clone().filter(|s| !s.is_closed()) {
+            let initial = sess_rx.borrow().clone().filter(|s| !s.is_closed());
+            let session = match initial {
                 Some(s) => s,
                 None => {
                     let deadline = Instant::now() + CONNECT_TIMEOUT * 2;
                     loop {
-                        if let Some(s) = sess_rx.borrow_and_update().clone().filter(|s| !s.is_closed()) {
+                        let current = sess_rx
+                            .borrow_and_update()
+                            .clone()
+                            .filter(|s| !s.is_closed());
+                        if let Some(s) = current {
                             break s;
                         }
-                        if *conn_fatal_rx.borrow() {
+                        let is_fatal = *conn_fatal_rx.borrow();
+                        if is_fatal {
                             return;
                         }
                         wake.notify_one();
@@ -1332,7 +1340,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             _ = conn_fatal_rx.changed() => {
-                                if *conn_fatal_rx.borrow() {
+                                let is_fatal = *conn_fatal_rx.borrow();
+                                if is_fatal {
                                     return;
                                 }
                             }
