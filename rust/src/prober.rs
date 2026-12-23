@@ -79,7 +79,8 @@ async fn measure_ping_rtt<S: TunnelIo>(
 
 /// Probe a server's health end-to-end (TCP + TLS + WS/SSH auth + PING/PONG).
 pub async fn probe_server_with_config(address: &str, cfg: &ProbeConfig) -> ProbeResult {
-    let server_addr = format!("{}:{}", address, cfg.port);
+    let (host, port) = crate::split_host_port(address, cfg.port);
+    let server_addr = crate::format_host_port(&host, port);
     let total_start = Instant::now();
 
     let tcp_stream = match timeout(cfg.timeout, TcpStream::connect(&server_addr)).await {
@@ -124,7 +125,7 @@ pub async fn probe_server_with_config(address: &str, cfg: &ProbeConfig) -> Probe
             }
         };
 
-        let server_name = make_server_name(address);
+        let server_name = make_server_name(&host);
         let mut tls_stream = match timeout(cfg.timeout, connector.connect(server_name, tcp_stream)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -150,7 +151,7 @@ pub async fn probe_server_with_config(address: &str, cfg: &ProbeConfig) -> Probe
         if let Some(ref path) = cfg.ws_path {
             match timeout(
                 cfg.timeout,
-                ws_client_connect(tls_stream, address, path, &cfg.candidate_keys),
+                ws_client_connect(tls_stream, &host, path, &cfg.candidate_keys),
             )
             .await
             {
@@ -183,7 +184,7 @@ pub async fn probe_server_with_config(address: &str, cfg: &ProbeConfig) -> Probe
     } else if let Some(ref path) = cfg.ws_path {
         match timeout(
             cfg.timeout,
-            ws_client_connect(tcp_stream, address, path, &cfg.candidate_keys),
+            ws_client_connect(tcp_stream, &host, path, &cfg.candidate_keys),
         )
         .await
         {

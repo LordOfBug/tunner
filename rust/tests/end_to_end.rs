@@ -976,3 +976,338 @@ async fn test_tsdb_metrics_push_and_rtt() -> Result<(), Box<dyn std::error::Erro
 
     Ok(())
 }
+
+struct CountingFront {
+    addr: String,
+    total_accepts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    open_conns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn spawn_counting_front(
+    listen_port: u16,
+    target_port: u16,
+) -> Result<CountingFront, Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let addr = format!("127.0.0.1:{}", listen_port);
+    let listener = TcpListener::bind(&addr).await?;
+    let total_accepts = Arc::new(AtomicUsize::new(0));
+    let open_conns = Arc::new(AtomicUsize::new(0));
+    let total_clone = Arc::clone(&total_accepts);
+    let open_clone = Arc::clone(&open_conns);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                break;
+            };
+            total_clone.fetch_add(1, Ordering::SeqCst);
+            open_clone.fetch_add(1, Ordering::SeqCst);
+            let open_inner = Arc::clone(&open_clone);
+            tokio::spawn(async move {
+                if let Ok(mut outbound) =
+                    TcpStream::connect(format!("127.0.0.1:{}", target_port)).await
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+                open_inner.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    Ok(CountingFront {
+        addr,
+        total_accepts,
+        open_conns,
+    })
+}
+
+async fn echo_roundtrip(port: u16, payload: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).await?;
+    s.write_all(payload).await?;
+    s.shutdown().await?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await?;
+    assert_eq!(resp, payload);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_zero_probe_pair_rotation_and_single_server_short_conn(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering;
+
+    let server_bin = env!("CARGO_BIN_EXE_tunserver");
+    let client_bin = env!("CARGO_BIN_EXE_tunclient");
+
+    let tunnel_port = 18900u16;
+    let echo_port = 18901u16;
+    let multi_client_port = 18902u16;
+    let solo_client_port = 18903u16;
+
+    let _server_proc = ProcessGuard(
+        Command::new(server_bin)
+            .args([
+                "-i",
+                "127.0.0.1",
+                "-l",
+                &tunnel_port.to_string(),
+                "-f",
+                &echo_port.to_string(),
+                "-m",
+                "test",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let _probe = wait_for_port(tunnel_port, 30).await?;
+    drop(_probe);
+
+    let fronts = vec![
+        spawn_counting_front(18911, tunnel_port).await?,
+        spawn_counting_front(18912, tunnel_port).await?,
+        spawn_counting_front(18913, tunnel_port).await?,
+        spawn_counting_front(18914, tunnel_port).await?,
+    ];
+    let solo_front = spawn_counting_front(18915, tunnel_port).await?;
+
+    // 1. Multi-server client with zero background probing and fast idle rotation
+    let _multi_client = ProcessGuard(
+        Command::new(client_bin)
+            .args([
+                "-i",
+                "127.0.0.1",
+                "-l",
+                &multi_client_port.to_string(),
+                "-r",
+                &tunnel_port.to_string(),
+                "-s",
+                &fronts[0].addr,
+                "-s",
+                &fronts[1].addr,
+                "-s",
+                &fronts[2].addr,
+                "-s",
+                &fronts[3].addr,
+                "--rotate-min",
+                "2",
+                "--rotate-max",
+                "2",
+                "--idle-grace",
+                "1",
+                "--hibernate-idle",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+
+    let ready = wait_for_port(multi_client_port, 30).await?;
+    drop(ready);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let initial_total: usize = fronts
+        .iter()
+        .map(|f| f.total_accepts.load(Ordering::SeqCst))
+        .sum();
+    assert_eq!(
+        initial_total, 1,
+        "Zero background probing must connect to exactly 1 server at startup"
+    );
+
+    // Send real traffic so idle rotation becomes eligible after soft_ttl + idle_grace
+    echo_roundtrip(multi_client_port, b"before-pair-rotation\n").await?;
+
+    let mut rotated = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let total: usize = fronts
+            .iter()
+            .map(|f| f.total_accepts.load(Ordering::SeqCst))
+            .sum();
+        let open: usize = fronts
+            .iter()
+            .map(|f| f.open_conns.load(Ordering::SeqCst))
+            .sum();
+        if total >= 2 && open == 1 {
+            rotated = true;
+            break;
+        }
+    }
+    assert!(rotated, "Expected multi-server client to rotate and close old tunnel");
+    let distinct_touched = fronts
+        .iter()
+        .filter(|f| f.total_accepts.load(Ordering::SeqCst) > 0)
+        .count();
+    assert!(
+        distinct_touched >= 2,
+        "Expected rotation to pick a different server front (touched={})",
+        distinct_touched
+    );
+    echo_roundtrip(multi_client_port, b"after-pair-rotation\n").await?;
+
+    // 2. Single-server short-connection cycling
+    let _solo_client = ProcessGuard(
+        Command::new(client_bin)
+            .args([
+                "-i",
+                "127.0.0.1",
+                "-l",
+                &solo_client_port.to_string(),
+                "-r",
+                &tunnel_port.to_string(),
+                "--rotate-min",
+                "2",
+                "--rotate-max",
+                "2",
+                "--idle-grace",
+                "1",
+                "--hibernate-idle",
+                "0",
+                &solo_front.addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+
+    let ready_solo = wait_for_port(solo_client_port, 30).await?;
+    drop(ready_solo);
+    echo_roundtrip(solo_client_port, b"before-solo-rotate\n").await?;
+
+    let mut solo_rotated = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if solo_front.total_accepts.load(Ordering::SeqCst) >= 2
+            && solo_front.open_conns.load(Ordering::SeqCst) == 1
+        {
+            solo_rotated = true;
+            break;
+        }
+    }
+    assert!(
+        solo_rotated,
+        "Expected single-server client to cycle short connection cleanly"
+    );
+    echo_roundtrip(solo_client_port, b"after-solo-rotate\n").await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_deep_idle_hibernation_and_concurrent_wake(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering;
+
+    let server_bin = env!("CARGO_BIN_EXE_tunserver");
+    let client_bin = env!("CARGO_BIN_EXE_tunclient");
+
+    let tunnel_port = 18920u16;
+    let echo_port = 18921u16;
+    let front_port = 18922u16;
+    let client_port = 18923u16;
+
+    let _server_proc = ProcessGuard(
+        Command::new(server_bin)
+            .args([
+                "-i",
+                "127.0.0.1",
+                "-l",
+                &tunnel_port.to_string(),
+                "-f",
+                &echo_port.to_string(),
+                "-m",
+                "test",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let _probe = wait_for_port(tunnel_port, 30).await?;
+    drop(_probe);
+
+    let front = spawn_counting_front(front_port, tunnel_port).await?;
+
+    let _client_proc = ProcessGuard(
+        Command::new(client_bin)
+            .args([
+                "-i",
+                "127.0.0.1",
+                "-l",
+                &client_port.to_string(),
+                "-r",
+                &tunnel_port.to_string(),
+                "-n",
+                "10k",
+                "--hibernate-idle",
+                "2",
+                "--idle-grace",
+                "1",
+                "--rotate-min",
+                "60",
+                "--rotate-max",
+                "120",
+                &front.addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+
+    let ready = wait_for_port(client_port, 30).await?;
+    drop(ready);
+
+    // Wait for initial tunnel connection
+    let mut connected = false;
+    for _ in 0..30 {
+        if front.open_conns.load(Ordering::SeqCst) == 1 {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "Expected initial tunnel connection");
+
+    // Wait for deep-idle hibernation to close the tunnel cleanly
+    let mut hibernated = false;
+    for _ in 0..50 {
+        if front.open_conns.load(Ordering::SeqCst) == 0 {
+            hibernated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(hibernated, "Expected client to hibernate and close tunnel when idle");
+    assert_eq!(front.total_accepts.load(Ordering::SeqCst), 1);
+
+    // Open 4 concurrent local connections while hibernated; all must wake and succeed
+    let mut tasks = Vec::new();
+    for i in 0..4u32 {
+        tasks.push(tokio::spawn(async move {
+            let msg = format!("wake-payload-{}\n", i);
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", client_port)).await?;
+            s.write_all(msg.as_bytes()).await?;
+            s.shutdown().await?;
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await?;
+            assert_eq!(resp, msg.as_bytes());
+            Ok::<(), std::io::Error>(())
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+
+    assert_eq!(
+        front.total_accepts.load(Ordering::SeqCst),
+        2,
+        "Expected all 4 concurrent wake connections to share 1 new tunnel"
+    );
+    assert_eq!(front.open_conns.load(Ordering::SeqCst), 1);
+
+    Ok(())
+}

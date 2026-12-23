@@ -16,6 +16,7 @@ use crate::codec::{encode_block, read_block};
 use crate::metrics::Metrics;
 use bytes::{Bytes, BytesMut};
 use log::{debug, info, warn};
+use rand::Rng;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -23,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 /// Send PAUSE once this many bytes are queued for one connection.
@@ -80,6 +81,7 @@ pub struct Session {
     /// Main FIFO stream queue (`CODE_START`, `Data`, `CODE_EOF`, `CODE_ABORT`).
     pub data: mpsc::Sender<Block>,
     pub metrics: Arc<Metrics>,
+    data_bytes: Arc<AtomicU64>,
     streams: Arc<Mutex<HashMap<u32, StreamHandle>>>,
 }
 
@@ -102,6 +104,7 @@ impl Session {
                 ctrl,
                 data,
                 metrics,
+                data_bytes: Arc::new(AtomicU64::new(0)),
                 streams: Arc::new(Mutex::new(HashMap::new())),
             },
             SessionIo { ctrl_rx, data_rx },
@@ -153,6 +156,11 @@ impl Session {
 
     pub fn active_streams(&self) -> usize {
         self.streams.lock().unwrap().len()
+    }
+
+    /// Total real `Data` payload bytes transferred on this session (TX + RX, excluding noise/pings).
+    pub fn data_bytes(&self) -> u64 {
+        self.data_bytes.load(Ordering::Relaxed)
     }
 
     fn get(&self, conn_id: u32) -> Option<StreamHandle> {
@@ -215,14 +223,55 @@ pub fn configure_tunnel_socket(s: &TcpStream) {
     let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
 }
 
+fn jitter_interval(base: Duration) -> Duration {
+    let pct: u64 = rand::thread_rng().gen_range(70..=120);
+    let ms = (base.as_millis() as u64).saturating_mul(pct) / 100;
+    Duration::from_millis(ms.max(100))
+}
+
+async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => loop {
+            if *r.borrow() {
+                return;
+            }
+            if r.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Run a tunnel until it dies. Returns a human-readable reason.
 pub async fn run_tunnel<S, H>(
+    stream: S,
+    session: Session,
+    io: SessionIo,
+    handler: H,
+    keepalive: Keepalive,
+    real_bytes: Option<Arc<AtomicU64>>,
+) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: BlockHandler,
+{
+    run_tunnel_with_shutdown(stream, session, io, handler, keepalive, real_bytes, None).await
+}
+
+/// Run a tunnel until it dies or `shutdown_rx` signals graceful close.
+///
+/// On graceful shutdown, any immediately queued blocks are flushed, `shutdown()`
+/// is invoked on the transport (sending WebSocket Close / TLS `close_notify` / TCP FIN),
+/// and the reader is given a brief window to observe the peer close before aborting.
+pub async fn run_tunnel_with_shutdown<S, H>(
     stream: S,
     session: Session,
     io: SessionIo,
     mut handler: H,
     keepalive: Keepalive,
     real_bytes: Option<Arc<AtomicU64>>,
+    shutdown_rx: Option<watch::Receiver<bool>>,
 ) -> String
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -235,13 +284,20 @@ where
         io.data_rx,
         keepalive.interval,
         real_bytes,
+        Arc::clone(&session.data_bytes),
         Arc::clone(&session.metrics),
+        shutdown_rx,
     ));
 
+    let mut reader_fut = std::pin::pin!(run_reader(r, &session, &mut handler, keepalive.timeout));
     let reason = tokio::select! {
-        r = run_reader(r, &session, &mut handler, keepalive.timeout) => r,
+        r = &mut reader_fut => r,
         w = &mut writer => match w {
-            Ok(Ok(())) => "tunnel writer finished".to_string(),
+            Ok(Ok(true)) => {
+                let _ = tokio::time::timeout(Duration::from_millis(400), &mut reader_fut).await;
+                "tunnel gracefully closed".to_string()
+            }
+            Ok(Ok(false)) => "tunnel writer finished".to_string(),
             Ok(Err(e)) => format!("tunnel write error: {}", e),
             Err(e) => format!("tunnel writer task failed: {}", e),
         },
@@ -252,14 +308,86 @@ where
     reason
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn flush_remaining_and_close<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<Block>,
+    data_rx: &mut mpsc::Receiver<Block>,
+    buf: &mut BytesMut,
+    real_bytes: Option<&Arc<AtomicU64>>,
+    session_data_bytes: &Arc<AtomicU64>,
+    metrics: &Arc<Metrics>,
+) -> std::io::Result<bool> {
+    buf.clear();
+    let mut has_data = false;
+    loop {
+        let next = match ctrl_rx.try_recv() {
+            Ok(b) => Some(b),
+            Err(_) => data_rx.try_recv().ok(),
+        };
+        match next {
+            Some(b) => {
+                record_tx_block(&b, &mut has_data, real_bytes, session_data_bytes, metrics);
+                encode_block(&b, buf)?;
+                if buf.len() >= MAX_BATCH_BYTES {
+                    if has_data {
+                        metrics.write_batches_total.fetch_add(1, Ordering::Relaxed);
+                        has_data = false;
+                    }
+                    w.write_all(buf).await?;
+                    buf.clear();
+                }
+            }
+            None => break,
+        }
+    }
+    if !buf.is_empty() {
+        if has_data {
+            metrics.write_batches_total.fetch_add(1, Ordering::Relaxed);
+        }
+        w.write_all(buf).await?;
+    }
+    w.flush().await?;
+    let _ = w.shutdown().await;
+    Ok(true)
+}
+
+fn record_tx_block(
+    b: &Block,
+    has_data: &mut bool,
+    real_bytes: Option<&Arc<AtomicU64>>,
+    session_data_bytes: &Arc<AtomicU64>,
+    metrics: &Arc<Metrics>,
+) {
+    metrics.blocks_tx_total.fetch_add(1, Ordering::Relaxed);
+    if b.is_data() {
+        *has_data = true;
+        let len = b.length() as u64;
+        metrics.bytes_tx_total.fetch_add(len, Ordering::Relaxed);
+        session_data_bytes.fetch_add(len, Ordering::Relaxed);
+        if let Some(rb) = real_bytes {
+            rb.fetch_add(len, Ordering::Relaxed);
+        }
+    } else if let BlockType::Control { code } = b.block_type() {
+        if code == CODE_NOISE || code == CODE_ECHO {
+            metrics
+                .noise_bytes_tx_total
+                .fetch_add(b.length() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut w: W,
     mut ctrl_rx: mpsc::UnboundedReceiver<Block>,
     mut data_rx: mpsc::Receiver<Block>,
     ping_every: Option<Duration>,
     real_bytes: Option<Arc<AtomicU64>>,
+    session_data_bytes: Arc<AtomicU64>,
     metrics: Arc<Metrics>,
-) -> std::io::Result<()> {
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+) -> std::io::Result<bool> {
     let mut buf = BytesMut::with_capacity(MAX_BATCH_BYTES + 16);
     let idle = ping_every.unwrap_or(Duration::from_secs(365 * 24 * 3600));
     let rtt_every = ping_every
@@ -272,32 +400,46 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     };
     let mut ctrl_open = true;
     let mut data_open = true;
-
-    let count = |b: &Block, has_data: &mut bool| {
-        metrics.blocks_tx_total.fetch_add(1, Ordering::Relaxed);
-        if b.is_data() {
-            *has_data = true;
-            let len = b.length() as u64;
-            metrics.bytes_tx_total.fetch_add(len, Ordering::Relaxed);
-            if let Some(rb) = &real_bytes {
-                rb.fetch_add(len, Ordering::Relaxed);
-            }
-        } else if let BlockType::Control { code } = b.block_type() {
-            if code == CODE_NOISE || code == CODE_ECHO {
-                metrics
-                    .noise_bytes_tx_total
-                    .fetch_add(b.length() as u64, Ordering::Relaxed);
-            }
-        }
-    };
+    let has_shutdown = shutdown_rx.is_some();
 
     loop {
-        if !ctrl_open && !data_open {
-            return Ok(());
+        if let Some(ref rx) = shutdown_rx {
+            if *rx.borrow() {
+                return flush_remaining_and_close(
+                    &mut w,
+                    &mut ctrl_rx,
+                    &mut data_rx,
+                    &mut buf,
+                    real_bytes.as_ref(),
+                    &session_data_bytes,
+                    &metrics,
+                )
+                .await;
+            }
         }
-        let deadline = Instant::now() + idle;
+        if !ctrl_open && !data_open {
+            return Ok(false);
+        }
+        let deadline = Instant::now()
+            + if ping_every.is_some() {
+                jitter_interval(idle)
+            } else {
+                idle
+            };
         let first = tokio::select! {
             biased;
+            _ = wait_shutdown(&mut shutdown_rx), if has_shutdown => {
+                return flush_remaining_and_close(
+                    &mut w,
+                    &mut ctrl_rx,
+                    &mut data_rx,
+                    &mut buf,
+                    real_bytes.as_ref(),
+                    &session_data_bytes,
+                    &metrics,
+                )
+                .await;
+            }
             b = ctrl_rx.recv(), if ctrl_open => match b {
                 Some(b) => b,
                 None => { ctrl_open = false; continue; }
@@ -307,21 +449,27 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 None => { data_open = false; continue; }
             },
             _ = tokio::time::sleep_until(next_rtt_probe), if ping_every.is_some() => {
-                next_rtt_probe = Instant::now() + rtt_every;
+                next_rtt_probe = Instant::now() + jitter_interval(rtt_every);
                 metrics.make_ping_block()
             }
             _ = tokio::time::sleep_until(deadline) => {
-                next_rtt_probe = Instant::now() + rtt_every;
+                next_rtt_probe = Instant::now() + jitter_interval(rtt_every);
                 metrics.make_ping_block()
             }
         };
 
         buf.clear();
         let mut has_data = false;
-        count(&first, &mut has_data);
+        record_tx_block(
+            &first,
+            &mut has_data,
+            real_bytes.as_ref(),
+            &session_data_bytes,
+            &metrics,
+        );
         encode_block(&first, &mut buf)?;
 
-        // Coalesce any immediately waiting blocks up to 64 KB into a single write_all + flush
+        // Coalesce any immediately waiting blocks up to 16 KB into a single write_all + flush
         while buf.len() < MAX_BATCH_BYTES {
             let next = match ctrl_rx.try_recv() {
                 Ok(b) => b,
@@ -330,7 +478,13 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                     Err(_) => break,
                 },
             };
-            count(&next, &mut has_data);
+            record_tx_block(
+                &next,
+                &mut has_data,
+                real_bytes.as_ref(),
+                &session_data_bytes,
+                &metrics,
+            );
             encode_block(&next, &mut buf)?;
         }
 
@@ -378,10 +532,12 @@ where
         let conn_id = block.conn_id;
         match block.block_type() {
             BlockType::Data { .. } => {
+                let data_len = block.data.len() as u64;
                 session
                     .metrics
                     .bytes_rx_total
-                    .fetch_add(block.data.len() as u64, Ordering::Relaxed);
+                    .fetch_add(data_len, Ordering::Relaxed);
+                session.data_bytes.fetch_add(data_len, Ordering::Relaxed);
                 match session.get(conn_id) {
                     Some(h) => {
                         let len = block.data.len();

@@ -13,7 +13,10 @@ use tunner::{
     auth::{client_authenticate, discover_default_keys, load_private_key},
     configure_tunnel_socket,
     metrics::{spawn_tsdb_reporter, Metrics, MonitoredTcpStream, TsdbConfig},
-    mux::{run_stream, run_tunnel, BlockHandler, BoxedIo, Keepalive, Session, STREAM_READ_BUF},
+    mux::{
+        run_stream, run_tunnel_with_shutdown, BlockHandler, BoxedIo, Keepalive, Session,
+        STREAM_READ_BUF,
+    },
     parse_rate,
     prober::{probe_server_with_config, ProbeConfig},
     server_pool::{PoolConfig, ServerPool},
@@ -24,8 +27,56 @@ use tunner::{
 
 /// Upper bound on TCP + TLS + WS/SSH handshake when establishing a tunnel.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-/// Max time to let in-flight streams finish on an old tunnel after a proactive switch.
-const SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Max time to drain active streams during a make-before-break rotation before graceful close.
+const ROTATE_DRAIN_MAX: Duration = Duration::from_secs(180);
+/// Max wait for graceful tunnel close after signaling shutdown.
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Delay before retrying a failed proactive rotation.
+const ROTATE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum number of alternative servers attempted during one proactive rotation.
+const ROTATE_MAX_ALTERNATIVES: usize = 2;
+
+/// Tracks real user data activity (excluding background noise and keepalive pings).
+struct ActivityTracker {
+    metrics: Arc<Metrics>,
+    last_data_bytes: AtomicU64,
+    last_active_ms: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new(metrics: Arc<Metrics>) -> Self {
+        let now_ms = metrics.now_micros() / 1000;
+        let bytes = metrics.bytes_tx_total.load(Ordering::Relaxed)
+            + metrics.bytes_rx_total.load(Ordering::Relaxed);
+        Self {
+            metrics,
+            last_data_bytes: AtomicU64::new(bytes),
+            last_active_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.metrics.now_micros() / 1000
+    }
+
+    fn touch(&self) {
+        self.last_active_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let now = self.now_ms();
+        let cur = self.metrics.bytes_tx_total.load(Ordering::Relaxed)
+            + self.metrics.bytes_rx_total.load(Ordering::Relaxed);
+        let prev = self.last_data_bytes.load(Ordering::Relaxed);
+        if cur != prev {
+            self.last_data_bytes.store(cur, Ordering::Relaxed);
+            self.last_active_ms.store(now, Ordering::Relaxed);
+            return Duration::ZERO;
+        }
+        let last = self.last_active_ms.load(Ordering::Relaxed);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "tunclient", about = "Tunner client daemon")]
@@ -134,10 +185,38 @@ struct Args {
     // Multi-server pool configuration
     #[arg(
         long = "probe-interval",
-        default_value_t = 60,
-        help = "Background probe interval in seconds for inactive servers"
+        default_value_t = 0,
+        help = "Background probe interval in seconds for fallback server (0 = zero background probing)"
     )]
     probe_interval: u64,
+
+    #[arg(
+        long = "rotate-min",
+        default_value_t = 300,
+        help = "Min tunnel lifetime in seconds before idle short-connection rotation (0 to disable)"
+    )]
+    rotate_min: u64,
+
+    #[arg(
+        long = "rotate-max",
+        default_value_t = 900,
+        help = "Max soft tunnel lifetime in seconds for randomized rotation window"
+    )]
+    rotate_max: u64,
+
+    #[arg(
+        long = "idle-grace",
+        default_value_t = 12,
+        help = "Seconds without real Data traffic before considered idle (for rotation and pausing noise)"
+    )]
+    idle_grace: u64,
+
+    #[arg(
+        long = "hibernate-idle",
+        default_value_t = 300,
+        help = "Seconds of continuous idle before closing tunnel until next local connection (0 to disable)"
+    )]
+    hibernate_idle: u64,
 
     #[arg(
         long = "switch-threshold",
@@ -203,7 +282,8 @@ async fn establish_tunnel_inner(
     candidate_keys: &[(PathBuf, PrivateKey)],
     metrics: &Arc<Metrics>,
 ) -> Result<BoxedIo, Box<dyn std::error::Error + Send + Sync>> {
-    let full_addr = format!("{}:{}", server_addr, args.remote_port);
+    let (host, port) = tunner::split_host_port(server_addr, args.remote_port);
+    let full_addr = tunner::format_host_port(&host, port);
     let tcp_stream = TcpStream::connect(&full_addr).await?;
     configure_tunnel_socket(&tcp_stream);
     let tcp_stream = MonitoredTcpStream::new(tcp_stream, Arc::clone(metrics));
@@ -216,13 +296,13 @@ async fn establish_tunnel_inner(
             args.tls_insecure,
         )
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-        let server_name = make_server_name(server_addr);
+        let server_name = make_server_name(&host);
         let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
         debug!("TLS 1.3 handshake completed with {}", full_addr);
 
         if let Some(ref path) = args.ws_path {
             let ws_stream =
-                ws_client_connect(tls_stream, server_addr, path, candidate_keys).await?;
+                ws_client_connect(tls_stream, &host, path, candidate_keys).await?;
             Ok(Box::new(ws_stream))
         } else {
             match client_authenticate(&mut tls_stream, candidate_keys).await {
@@ -242,7 +322,7 @@ async fn establish_tunnel_inner(
             Ok(Box::new(tls_stream))
         }
     } else if let Some(ref path) = args.ws_path {
-        let ws_stream = ws_client_connect(tcp_stream, server_addr, path, candidate_keys).await?;
+        let ws_stream = ws_client_connect(tcp_stream, &host, path, candidate_keys).await?;
         Ok(Box::new(ws_stream))
     } else {
         Ok(Box::new(tcp_stream))
@@ -274,6 +354,8 @@ fn spawn_noise_task(
     noise_source: Arc<NoiseSource>,
     session: Session,
     real_bytes: Arc<AtomicU64>,
+    activity: Arc<ActivityTracker>,
+    idle_pause: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -282,8 +364,10 @@ fn spawn_noise_task(
         let code = if echo { CODE_ECHO } else { CODE_NOISE };
 
         debug!(
-            "Noise generator active: target ~{} bytes every ~{} ms (with jitter)",
-            target_bytes, base_tick_ms
+            "Noise generator active: target ~{} bytes every ~{} ms (with jitter, idle pause={}s)",
+            target_bytes,
+            base_tick_ms,
+            idle_pause.as_secs()
         );
 
         loop {
@@ -301,6 +385,18 @@ fn spawn_noise_task(
                         break;
                     }
                 }
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            if !idle_pause.is_zero()
+                && session.active_streams() == 0
+                && activity.idle_duration() >= idle_pause
+            {
+                real_bytes.swap(0, Ordering::Relaxed);
+                continue;
             }
 
             let real_sent = real_bytes.swap(0, Ordering::Relaxed);
@@ -384,17 +480,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if use_multi_server {
         info!(
-            "Multi-server pool: {} candidates (auto-switch: {}, probe: {}s, threshold: {}%)",
+            "Multi-server pool: {} candidates (auto-switch: {}, probe: {}s, rotate: {}-{}s, hibernate: {}s)",
             server_addresses.len(),
             !args.disable_auto_switch,
             args.probe_interval,
-            args.switch_threshold
+            args.rotate_min,
+            args.rotate_max.max(args.rotate_min),
+            args.hibernate_idle
         );
         for (idx, addr) in server_addresses.iter().enumerate() {
-            debug!("  [{}] {}:{}", idx + 1, addr, args.remote_port);
+            let (h, p) = tunner::split_host_port(addr, args.remote_port);
+            debug!("  [{}] {}", idx + 1, tunner::format_host_port(&h, p));
         }
     } else {
-        info!("Single-server: {}:{}", server_addresses[0], args.remote_port);
+        let (h, p) = tunner::split_host_port(&server_addresses[0], args.remote_port);
+        info!(
+            "Single-server: {} (rotate: {}-{}s, hibernate: {}s)",
+            tunner::format_host_port(&h, p),
+            args.rotate_min,
+            args.rotate_max.max(args.rotate_min),
+            args.hibernate_idle
+        );
     }
 
     debug!(
@@ -425,52 +531,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout: Duration::from_secs(5),
     };
 
-    let server_pool: Option<Arc<Mutex<ServerPool>>> = if use_multi_server {
-        let pool_config = PoolConfig {
-            rtt_history_size: args.rtt_history_size,
-            switch_threshold_pct: args.switch_threshold,
-            hysteresis_bonus_pct: args.switch_hysteresis,
-            probe_interval: Duration::from_secs(args.probe_interval),
-            probe_timeout: Duration::from_secs(5),
-            auto_switch_enabled: !args.disable_auto_switch,
-        };
-        let pool = ServerPool::new(server_addresses.clone(), pool_config);
-        Some(Arc::new(Mutex::new(pool)))
-    } else {
-        None
+    let pool_config = PoolConfig {
+        rtt_history_size: args.rtt_history_size,
+        switch_threshold_pct: args.switch_threshold,
+        hysteresis_bonus_pct: args.switch_hysteresis,
+        probe_interval: Duration::from_secs(args.probe_interval),
+        probe_timeout: Duration::from_secs(5),
+        auto_switch_enabled: use_multi_server && !args.disable_auto_switch,
     };
+    let server_pool = Arc::new(Mutex::new(ServerPool::new(
+        server_addresses.clone(),
+        pool_config,
+    )));
 
-    // 1. In multi-server mode, probe all candidates in parallel at startup so we connect
-    // to the fastest healthy server immediately instead of blindly trying server[0].
-    if let Some(ref pool) = server_pool {
-        info!("Probing {} candidate servers...", server_addresses.len());
-        let results = probe_servers_parallel(server_addresses.clone(), probe_cfg.clone()).await;
-        let mut p = pool.lock().unwrap();
-        for res in &results {
-            p.record_probe(res);
-            if res.success {
-                info!(
-                    "  probe OK: {} (rtt={}ms, handshake={}ms)",
-                    res.address, res.rtt_ms, res.handshake_ms
-                );
-            } else {
-                warn!(
-                    "  probe FAIL: {} ({})",
-                    res.address,
-                    res.error.as_deref().unwrap_or("unknown error")
-                );
+    // 1. Pick a random initial (major, fallback) pair.
+    // With default probe_interval=0 (zero background probing), we do NOT touch any other server.
+    let startup_candidates: Vec<String> = server_pool.lock().unwrap().pick_initial_or_wake_order();
+
+    if use_multi_server && args.probe_interval > 0 {
+        if let Some(fb) = server_pool.lock().unwrap().fallback_server().map(str::to_string) {
+            info!("Probing selected fallback server {}...", fb);
+            let results = probe_servers_parallel(vec![fb], probe_cfg.clone()).await;
+            let mut p = server_pool.lock().unwrap();
+            for res in &results {
+                p.record_probe(res);
+                if res.success {
+                    info!(
+                        "  probe OK: {} (rtt={}ms, handshake={}ms)",
+                        res.address, res.rtt_ms, res.handshake_ms
+                    );
+                } else {
+                    warn!(
+                        "  probe FAIL: {} ({})",
+                        res.address,
+                        res.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
             }
+            metrics.update_server_pool_stats(p.get_stats());
         }
-        metrics.update_server_pool_stats(p.get_stats());
     }
 
-    // Establish initial tunnel (falling back through ranked candidates if needed)
-    let startup_candidates: Vec<String> = if let Some(ref pool) = server_pool {
-        pool.lock().unwrap().ranked_servers()
-    } else {
-        vec![server_addresses[0].clone()]
-    };
-
+    // Establish initial tunnel (sequentially trying the chosen pair / remaining candidates on failure)
     let mut initial_conn: Option<(BoxedIo, String, u64)> = None;
     let mut last_err: Option<String> = None;
     for candidate in &startup_candidates {
@@ -483,9 +585,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 warn!("Initial connect to {} failed: {}", candidate, e);
-                if let Some(ref pool) = server_pool {
-                    pool.lock().unwrap().record_failure(candidate);
-                }
+                server_pool.lock().unwrap().record_failure(candidate);
                 last_err = Some(e.to_string());
             }
         }
@@ -498,23 +598,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metrics
         .handshake_last_ms
         .store(handshake_ms, Ordering::Relaxed);
+    let (init_host, init_port) = tunner::split_host_port(&initial_server, args.remote_port);
+    let init_endpoint = tunner::format_host_port(&init_host, init_port);
     metrics.log_event(
         "info",
-        format!(
-            "connected to {}:{} ({})",
-            initial_server, args.remote_port, transport_mode
-        ),
+        format!("connected to {} ({})", init_endpoint, transport_mode),
     );
-    info!(
-        "Connected to {}:{} ({}ms)",
-        initial_server, args.remote_port, handshake_ms
-    );
-
-    if let Some(ref pool) = server_pool {
-        let mut p = pool.lock().unwrap();
+    let initial_fallback = {
+        let mut p = server_pool.lock().unwrap();
         p.record_connect(&initial_server, handshake_ms);
         p.set_current(&initial_server);
-        metrics.update_server_pool_stats(p.get_stats());
+        if use_multi_server {
+            metrics.update_server_pool_stats(p.get_stats());
+        }
+        p.fallback_server().map(str::to_string)
+    };
+    if let Some(ref fb) = initial_fallback {
+        info!(
+            "Connected to {} ({}ms; fallback: {})",
+            init_endpoint, handshake_ms, fb
+        );
+    } else {
+        info!("Connected to {} ({}ms)", init_endpoint, handshake_ms);
     }
 
     let noise_source = if min_rate > 0 {
@@ -523,9 +628,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let activity = Arc::new(ActivityTracker::new(Arc::clone(&metrics)));
     let (initial_session, initial_io) = Session::new_with_metrics(Arc::clone(&metrics));
-    let active_session: Arc<Mutex<Option<Session>>> =
-        Arc::new(Mutex::new(Some(initial_session.clone())));
+    let (session_tx, session_rx) = watch::channel::<Option<Session>>(Some(initial_session.clone()));
+    let wake_notify = Arc::new(Notify::new());
     let current_server: Arc<Mutex<String>> = Arc::new(Mutex::new(initial_server.clone()));
     let (fatal_tx, mut fatal_rx) = watch::channel(false);
     let eval_notify = Arc::new(Notify::new());
@@ -541,8 +647,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.tsdb_interval,
     ) {
         let route_label = match args.ws_path.as_deref() {
-            Some(p) => format!("{}{}", initial_server, tunner::ws::normalize_ws_path(p)),
-            None => format!("{}:{}", initial_server, args.remote_port),
+            Some(p) => format!("{}{}", init_host, tunner::ws::normalize_ws_path(p)),
+            None => init_endpoint.clone(),
         };
         spawn_tsdb_reporter(
             tsdb_cfg,
@@ -554,9 +660,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 3. Background prober: probes all inactive servers in parallel and notifies supervisor
-    if let Some(ref pool) = server_pool {
-        let pool_clone = Arc::clone(pool);
+    // 3. Optional background prober: only active when --probe-interval > 0 (probes fallback only)
+    if use_multi_server && args.probe_interval > 0 {
+        let pool_clone = Arc::clone(&server_pool);
         let metrics_clone = Arc::clone(&metrics);
         let probe_interval_secs = args.probe_interval.max(10);
         let probe_cfg_bg = probe_cfg.clone();
@@ -565,7 +671,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(probe_interval_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await; // Startup probe already ran
+            interval.tick().await;
 
             loop {
                 interval.tick().await;
@@ -591,19 +697,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 4. Active-tunnel RTT, hang/stall, and stream-outcome monitor
-    if let Some(ref pool) = server_pool {
-        let pool_clone = Arc::clone(pool);
+    // 4. Active-tunnel RTT, hang/stall, and stream-outcome monitor (hibernation-safe)
+    if use_multi_server {
+        let pool_clone = Arc::clone(&server_pool);
         let metrics_clone = Arc::clone(&metrics);
         let current_server_clone = Arc::clone(&current_server);
+        let session_rx_mon = session_rx.clone();
         let notify_rtt = Arc::clone(&eval_notify);
         let keepalive_secs = args.keepalive;
-        // Matches mux.rs `rtt_every = min(keepalive, 15s)`
+        // Matches mux.rs `rtt_every = min(keepalive, 15s)` with +50% + 8s headroom for jitter
         let rtt_every_secs = if keepalive_secs > 0 {
             keepalive_secs.min(15).max(1)
         } else {
             0
         };
+        let pong_timeout = Duration::from_secs((rtt_every_secs * 3 / 2) + 8);
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -618,6 +726,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             loop {
                 interval.tick().await;
+
+                let has_active_tunnel = session_rx_mon
+                    .borrow()
+                    .as_ref()
+                    .map(|s| !s.is_closed())
+                    .unwrap_or(false);
+                if !has_active_tunnel {
+                    last_pong_at = Instant::now();
+                    continue;
+                }
 
                 let server = current_server_clone.lock().unwrap().clone();
                 if server != observed_server {
@@ -636,9 +754,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_rtt_count = rtt_count;
                     last_pong_at = Instant::now();
                     changed = true;
-                } else if rtt_every_secs > 0
-                    && last_pong_at.elapsed() >= Duration::from_secs(rtt_every_secs + 6)
-                {
+                } else if rtt_every_secs > 0 && last_pong_at.elapsed() >= pong_timeout {
                     // Expected keepalive pong did not arrive -> active tunnel may be hung
                     pool_clone.lock().unwrap().record_missed_pong(&server);
                     last_pong_at = Instant::now();
@@ -680,32 +796,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 5. Tunnel supervisor: owns the active tunnel and performs clean handoffs on switch
+    // 5. Tunnel supervisor: manages active pair, idle rotation, hibernation, and failover
     let sup_args = Arc::clone(&args);
     let sup_keys = Arc::clone(&candidate_keys);
-    let sup_session = Arc::clone(&active_session);
+    let sup_session_tx = session_tx.clone();
     let sup_metrics = Arc::clone(&metrics);
-    let sup_pool = server_pool.clone();
+    let sup_pool = Arc::clone(&server_pool);
     let sup_current_server = Arc::clone(&current_server);
     let sup_notify = Arc::clone(&eval_notify);
+    let sup_wake = Arc::clone(&wake_notify);
+    let sup_activity = Arc::clone(&activity);
     let keepalive = Keepalive::from_secs(args.keepalive);
 
     tokio::spawn(async move {
         let mut current_stream = Some((initial_stream, initial_session, initial_io, initial_server));
         let mut backoff_secs = 1u64;
+        let mut hibernating = false;
+        let mut wake_mode = false;
 
         loop {
+            if hibernating {
+                sup_session_tx.send_replace(None);
+                sup_wake.notified().await;
+                hibernating = false;
+                wake_mode = true;
+                sup_activity.touch();
+                info!("Waking tunnel from hibernation due to incoming local connection");
+            }
+
             let (stream, session, io, server_addr) = match current_stream.take() {
                 Some(initial) => {
                     backoff_secs = 1;
                     initial
                 }
                 None => {
-                    // Pick best available candidate from pool (falls through on failure)
-                    let candidates: Vec<String> = if let Some(ref pool) = sup_pool {
-                        pool.lock().unwrap().ranked_servers()
-                    } else {
-                        vec![server_addresses[0].clone()]
+                    let candidates: Vec<String> = {
+                        let mut p = sup_pool.lock().unwrap();
+                        let list = if wake_mode {
+                            wake_mode = false;
+                            p.pick_initial_or_wake_order()
+                        } else {
+                            p.pick_failover_order()
+                        };
+                        if list.is_empty() {
+                            p.ranked_servers()
+                        } else {
+                            list
+                        }
                     };
 
                     let mut reconnected = None;
@@ -722,49 +859,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             Ok(s) => {
                                 let hs_ms = hs_t0.elapsed().as_millis() as u64;
-                                info!(
-                                    "Reconnected tunnel to {}:{} ({}ms)",
-                                    target_server, sup_args.remote_port, hs_ms
-                                );
-
+                                let (th, tp) =
+                                    tunner::split_host_port(target_server, sup_args.remote_port);
+                                let endpoint = tunner::format_host_port(&th, tp);
                                 sup_metrics
                                     .handshake_last_ms
                                     .store(hs_ms, Ordering::Relaxed);
                                 sup_metrics
                                     .tunnel_reconnects_total
                                     .fetch_add(1, Ordering::Relaxed);
-                                sup_metrics.log_event(
-                                    "info",
-                                    format!(
-                                        "reconnected to {}:{}",
-                                        target_server, sup_args.remote_port
-                                    ),
-                                );
+                                sup_metrics
+                                    .log_event("info", format!("connected to {}", endpoint));
 
-                                if let Some(ref pool) = sup_pool {
-                                    let mut p = pool.lock().unwrap();
+                                let fallback = {
+                                    let mut p = sup_pool.lock().unwrap();
                                     p.record_connect(target_server, hs_ms);
                                     p.set_current(target_server);
-                                    sup_metrics.update_server_pool_stats(p.get_stats());
-                                }
+                                    if use_multi_server {
+                                        sup_metrics.update_server_pool_stats(p.get_stats());
+                                    }
+                                    p.fallback_server().map(str::to_string)
+                                };
                                 *sup_current_server.lock().unwrap() = target_server.clone();
+
+                                if let Some(fb) = fallback {
+                                    info!(
+                                        "Connected tunnel to {} ({}ms; fallback: {})",
+                                        endpoint, hs_ms, fb
+                                    );
+                                } else {
+                                    info!("Connected tunnel to {} ({}ms)", endpoint, hs_ms);
+                                }
 
                                 backoff_secs = 1;
                                 let (sess, sess_io) =
                                     Session::new_with_metrics(Arc::clone(&sup_metrics));
-                                *sup_session.lock().unwrap() = Some(sess.clone());
+                                sup_session_tx.send_replace(Some(sess.clone()));
                                 reconnected = Some((s, sess, sess_io, target_server.clone()));
                                 break;
                             }
                             Err(e) => {
-                                if let Some(ref pool) = sup_pool {
-                                    let mut p = pool.lock().unwrap();
+                                {
+                                    let mut p = sup_pool.lock().unwrap();
                                     p.record_failure(target_server);
-                                    sup_metrics.update_server_pool_stats(p.get_stats());
+                                    if use_multi_server {
+                                        sup_metrics.update_server_pool_stats(p.get_stats());
+                                    }
                                 }
-                                warn!("Reconnect failed to {} ({})", target_server, e);
-                                sup_metrics
-                                    .log_event("warn", format!("reconnect failed ({}): {}", target_server, e));
+                                warn!("Connect failed to {} ({})", target_server, e);
+                                sup_metrics.log_event(
+                                    "warn",
+                                    format!("connect failed ({}): {}", target_server, e),
+                                );
                             }
                         }
                     }
@@ -774,7 +920,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None => {
                             let jitter_ms = rand::thread_rng().gen_range(0..500);
                             warn!(
-                                "All tunnel servers failed; retrying in ~{}s...",
+                                "All attempted tunnel servers failed; retrying in ~{}s...",
                                 backoff_secs
                             );
                             tokio::time::sleep(
@@ -798,26 +944,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Arc::clone(ns),
                     session.clone(),
                     Arc::clone(&real_bytes),
+                    Arc::clone(&sup_activity),
+                    Duration::from_secs(sup_args.idle_grace),
                     noise_stop_rx,
                 );
             }
 
+            let rotate_enabled = sup_args.rotate_min > 0;
+            let (soft_ttl, hard_ttl) = if rotate_enabled {
+                let mut rng = rand::thread_rng();
+                let rot_min = sup_args.rotate_min;
+                let rot_max = sup_args.rotate_max.max(rot_min);
+                let soft = rng.gen_range(rot_min..=rot_max);
+                let hard_span = (rot_max - rot_min).max(rot_min).max(1);
+                let hard = rng.gen_range(rot_max..=rot_max.saturating_add(hard_span));
+                (Duration::from_secs(soft), Duration::from_secs(hard))
+            } else {
+                (Duration::MAX, Duration::MAX)
+            };
+            let tunnel_started = Instant::now();
+            let mut rotate_retry_after: Option<Instant> = None;
+
+            if rotate_enabled {
+                debug!(
+                    "Tunnel {} lifecycle: soft_ttl={}s, hard_ttl={}s, idle_grace={}s, hibernate={}s",
+                    server_addr,
+                    soft_ttl.as_secs(),
+                    hard_ttl.as_secs(),
+                    sup_args.idle_grace,
+                    sup_args.hibernate_idle
+                );
+            }
+
+            let (tunnel_shutdown_tx, tunnel_shutdown_rx) = watch::channel(false);
             let session_for_drain = session.clone();
-            let mut tunnel_handle = tokio::spawn(run_tunnel(
+            let mut tunnel_handle = tokio::spawn(run_tunnel_with_shutdown(
                 stream,
                 session,
                 io,
                 ClientHandler,
                 keepalive,
                 Some(real_bytes),
+                Some(tunnel_shutdown_rx),
             ));
 
-            let mut eval_tick = tokio::time::interval(Duration::from_secs(15));
-            eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            eval_tick.tick().await; // Skip immediate tick
+            let mut lifecycle_tick = tokio::time::interval(Duration::from_secs(1));
+            lifecycle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            lifecycle_tick.tick().await; // Skip immediate tick
 
-            // Wait for either tunnel death OR a validated server switch
             let mut switched = false;
+            let mut entered_hibernation = false;
             let mut disconnect_reason = String::new();
 
             loop {
@@ -829,26 +1005,114 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         break;
                     }
-                    _ = eval_tick.tick(), if sup_pool.is_some() => {}
-                    _ = sup_notify.notified(), if sup_pool.is_some() => {}
+                    _ = lifecycle_tick.tick() => {}
+                    _ = sup_notify.notified(), if use_multi_server => {}
                 }
 
-                // Evaluate server switch if multi-server pool is active
-                let decision = sup_pool
-                    .as_ref()
-                    .and_then(|pool| pool.lock().unwrap().should_switch());
+                // 1. Deep-idle hibernation check
+                if sup_args.hibernate_idle > 0 {
+                    let idle = sup_activity.idle_duration();
+                    let active_cnt = session_for_drain.active_streams();
+                    let hib_dur = Duration::from_secs(sup_args.hibernate_idle);
+                    if (active_cnt == 0 && idle >= hib_dur)
+                        || (active_cnt > 0 && idle >= hib_dur.saturating_mul(2))
+                    {
+                        sup_session_tx.send_replace(None);
+                        let _ = noise_stop_tx.send(true);
+                        let _ = tunnel_shutdown_tx.send(true);
+                        let abort_handle = tunnel_handle.abort_handle();
+                        if tokio::time::timeout(Duration::from_secs(1), &mut tunnel_handle)
+                            .await
+                            .is_err()
+                        {
+                            abort_handle.abort();
+                        }
+                        info!(
+                            "Tunnel idle for {}s; hibernating until next local connection (closed {})",
+                            idle.as_secs(),
+                            server_addr
+                        );
+                        sup_metrics.log_event(
+                            "info",
+                            format!(
+                                "hibernating after {}s idle (closed {})",
+                                idle.as_secs(),
+                                server_addr
+                            ),
+                        );
+                        hibernating = true;
+                        entered_hibernation = true;
+                        break;
+                    }
+                }
 
-                if let Some(decision) = decision {
-                    info!("🔄 Switching server: {}", decision.reason);
-                    info!(
-                        "   Current: {} (score: {:.3}) → New: {} (score: {:.3})",
-                        server_addr, decision.current_score, decision.new_server, decision.new_score
-                    );
+                // 2. Evaluate health/stall switch OR opportunistic/hard short-connection rotation
+                let switch_decision = if use_multi_server {
+                    sup_pool.lock().unwrap().should_switch()
+                } else {
+                    None
+                };
 
+                let (targets, urgent, is_rotation, reason) = if let Some(decision) = switch_decision
+                {
+                    (
+                        vec![decision.new_server],
+                        decision.urgent,
+                        false,
+                        decision.reason,
+                    )
+                } else if rotate_enabled
+                    && rotate_retry_after
+                        .map(|t| Instant::now() >= t)
+                        .unwrap_or(true)
+                {
+                    let age = tunnel_started.elapsed();
+                    let idle = sup_activity.idle_duration();
+                    let had_traffic = session_for_drain.data_bytes() > 0;
+                    let idle_ready = idle >= Duration::from_secs(sup_args.idle_grace);
+                    if (age >= soft_ttl && had_traffic && idle_ready) || age >= hard_ttl {
+                        let why = if age >= hard_ttl {
+                            format!(
+                                "hard rotation TTL reached (age={}s >= {}s)",
+                                age.as_secs(),
+                                hard_ttl.as_secs()
+                            )
+                        } else {
+                            format!(
+                                "idle rotation (age={}s >= {}s, idle={}s)",
+                                age.as_secs(),
+                                soft_ttl.as_secs(),
+                                idle.as_secs()
+                            )
+                        };
+                        let cands = sup_pool
+                            .lock()
+                            .unwrap()
+                            .pick_rotation_candidates(ROTATE_MAX_ALTERNATIVES);
+                        (cands, false, true, why)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+
+                if targets.is_empty() {
+                    continue;
+                }
+
+                if is_rotation {
+                    info!("Rotating tunnel from {}: {}", server_addr, reason);
+                } else {
+                    info!("Switching server from {}: {}", server_addr, reason);
+                }
+
+                let mut handoff_done = false;
+                for target in targets {
                     let switch_start = Instant::now();
                     match establish_tunnel(
                         &sup_args,
-                        &decision.new_server,
+                        &target,
                         use_tls,
                         &sup_keys,
                         &sup_metrics,
@@ -861,75 +1125,127 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Session::new_with_metrics(Arc::clone(&sup_metrics));
 
                             // Atomically route all new local connections to the new session
-                            *sup_session.lock().unwrap() = Some(new_sess.clone());
-                            *sup_current_server.lock().unwrap() = decision.new_server.clone();
+                            sup_session_tx.send_replace(Some(new_sess.clone()));
+                            *sup_current_server.lock().unwrap() = target.clone();
                             sup_metrics
                                 .handshake_last_ms
                                 .store(switch_ms, Ordering::Relaxed);
 
-                            if let Some(ref pool) = sup_pool {
-                                let mut p = pool.lock().unwrap();
-                                p.record_connect(&decision.new_server, switch_ms);
-                                p.set_current(&decision.new_server);
-                                sup_metrics.update_server_pool_stats(p.get_stats());
-                            }
+                            let new_fallback = {
+                                let mut p = sup_pool.lock().unwrap();
+                                p.record_connect(&target, switch_ms);
+                                if is_rotation {
+                                    p.activate_rotated(&target);
+                                } else {
+                                    p.set_current(&target);
+                                }
+                                if use_multi_server {
+                                    sup_metrics.update_server_pool_stats(p.get_stats());
+                                }
+                                p.fallback_server().map(str::to_string)
+                            };
 
-                            info!(
-                                "✓ Switch to {} complete in {}ms; draining old tunnel ({})",
-                                decision.new_server, switch_ms, server_addr
-                            );
+                            if let Some(ref fb) = new_fallback {
+                                info!(
+                                    "✓ {} to {} complete in {}ms (fallback: {}); closing old tunnel ({})",
+                                    if is_rotation { "Rotation" } else { "Switch" },
+                                    target,
+                                    switch_ms,
+                                    fb,
+                                    server_addr
+                                );
+                            } else {
+                                info!(
+                                    "✓ {} to {} complete in {}ms; closing old tunnel ({})",
+                                    if is_rotation { "Rotation" } else { "Switch" },
+                                    target,
+                                    switch_ms,
+                                    server_addr
+                                );
+                            }
                             sup_metrics.log_event(
                                 "info",
                                 format!(
-                                    "switched {} -> {} ({}ms)",
-                                    server_addr, decision.new_server, switch_ms
+                                    "{} {} -> {} ({}ms)",
+                                    if is_rotation { "rotated" } else { "switched" },
+                                    server_addr,
+                                    target,
+                                    switch_ms
                                 ),
                             );
 
-                            // Stop noise on old tunnel and drain/abort it in the background
+                            // Stop noise on old tunnel and gracefully drain/close it in the background
                             let _ = noise_stop_tx.send(true);
-                            let urgent = decision.urgent;
+                            let drain_idle_limit = Duration::from_secs(sup_args.idle_grace.max(15));
                             tokio::spawn(async move {
                                 if !urgent && session_for_drain.active_streams() > 0 {
-                                    let deadline = Instant::now() + SWITCH_DRAIN_TIMEOUT;
+                                    let drain_start = Instant::now();
+                                    let mut last_bytes = session_for_drain.data_bytes();
+                                    let mut last_progress = Instant::now();
                                     while session_for_drain.active_streams() > 0
-                                        && Instant::now() < deadline
+                                        && drain_start.elapsed() < ROTATE_DRAIN_MAX
+                                        && last_progress.elapsed() < drain_idle_limit
                                     {
-                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        let cur = session_for_drain.data_bytes();
+                                        if cur != last_bytes {
+                                            last_bytes = cur;
+                                            last_progress = Instant::now();
+                                        }
                                     }
                                 }
-                                tunnel_handle.abort();
+                                let _ = tunnel_shutdown_tx.send(true);
+                                let abort_handle = tunnel_handle.abort_handle();
+                                if tokio::time::timeout(GRACEFUL_CLOSE_TIMEOUT, &mut tunnel_handle)
+                                    .await
+                                    .is_err()
+                                {
+                                    abort_handle.abort();
+                                }
                             });
 
-                            // Hand ownership of the new tunnel to the supervisor loop
-                            current_stream =
-                                Some((new_stream, new_sess, new_io, decision.new_server));
+                            current_stream = Some((new_stream, new_sess, new_io, target));
                             switched = true;
+                            handoff_done = true;
                             break;
                         }
                         Err(e) => {
-                            warn!("Switch to {} failed: {}", decision.new_server, e);
-                            if let Some(ref pool) = sup_pool {
-                                let mut p = pool.lock().unwrap();
-                                p.record_failure(&decision.new_server);
+                            warn!(
+                                "{} to {} failed: {}",
+                                if is_rotation { "Rotation" } else { "Switch" },
+                                target,
+                                e
+                            );
+                            let mut p = sup_pool.lock().unwrap();
+                            p.record_failure(&target);
+                            if use_multi_server {
                                 sup_metrics.update_server_pool_stats(p.get_stats());
                             }
                         }
                     }
                 }
+
+                if handoff_done {
+                    break;
+                }
+                if is_rotation {
+                    rotate_retry_after = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+                }
             }
 
-            if switched {
+            if switched || entered_hibernation {
                 continue;
             }
 
             let _ = noise_stop_tx.send(true);
-            *sup_session.lock().unwrap() = None;
+            sup_session_tx.send_replace(None);
 
-            if let Some(ref pool) = sup_pool {
-                let mut p = pool.lock().unwrap();
+            {
+                let mut p = sup_pool.lock().unwrap();
                 p.record_disconnect(&server_addr);
-                sup_metrics.update_server_pool_stats(p.get_stats());
+                if use_multi_server {
+                    sup_metrics.update_server_pool_stats(p.get_stats());
+                }
             }
 
             sup_metrics.log_event(
@@ -954,7 +1270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 6. Accept local connections and multiplex onto the current active session
+    // 6. Accept local connections; wake hibernating tunnel on demand and wait seamlessly
     loop {
         let (socket, peer_addr) = tokio::select! {
             res = listener.accept() => {
@@ -976,20 +1292,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let _ = socket.set_nodelay(true);
-        let maybe_session = active_session.lock().unwrap().clone();
-        let Some(session) = maybe_session.filter(|s| !s.is_closed()) else {
-            warn!(
-                "Rejecting connection from {} while tunnel is reconnecting",
-                peer_addr
-            );
-            continue;
-        };
+        activity.touch();
+        wake_notify.notify_one();
 
-        let conn_id = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
-        debug!("Accepted connection {:08x} from {}", conn_id, peer_addr);
+        let mut sess_rx = session_rx.clone();
+        let wake = Arc::clone(&wake_notify);
+        let act = Arc::clone(&activity);
+        let mut conn_fatal_rx = fatal_rx.clone();
 
-        let rx = session.register(conn_id);
         tokio::spawn(async move {
+            let session = match sess_rx.borrow().clone().filter(|s| !s.is_closed()) {
+                Some(s) => s,
+                None => {
+                    let deadline = Instant::now() + CONNECT_TIMEOUT * 2;
+                    loop {
+                        if let Some(s) = sess_rx.borrow_and_update().clone().filter(|s| !s.is_closed()) {
+                            break s;
+                        }
+                        if *conn_fatal_rx.borrow() {
+                            return;
+                        }
+                        wake.notify_one();
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            warn!(
+                                "Rejecting connection from {}: timed out waiting for tunnel",
+                                peer_addr
+                            );
+                            return;
+                        }
+                        tokio::select! {
+                            res = tokio::time::timeout(remaining, sess_rx.changed()) => {
+                                if !matches!(res, Ok(Ok(()))) {
+                                    warn!(
+                                        "Rejecting connection from {}: tunnel unavailable",
+                                        peer_addr
+                                    );
+                                    return;
+                                }
+                            }
+                            _ = conn_fatal_rx.changed() => {
+                                if *conn_fatal_rx.borrow() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            act.touch();
+            let conn_id = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
+            debug!("Accepted connection {:08x} from {}", conn_id, peer_addr);
+
+            let rx = session.register(conn_id);
             if session
                 .data
                 .send(Block::new_control(conn_id, CODE_START))

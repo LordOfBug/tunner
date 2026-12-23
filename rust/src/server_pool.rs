@@ -4,6 +4,7 @@
 //! and automatically selects the best candidate. Telemetry is exported to TSDB.
 
 use log::{debug, warn};
+use rand::seq::SliceRandom;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,10 @@ use std::time::{Duration, Instant};
 const STREAM_OUTCOME_WINDOW: usize = 20;
 /// Cooldown after a switch during which `hysteresis_bonus_pct` is applied to prevent flapping.
 const SWITCH_HYSTERESIS_COOLDOWN: Duration = Duration::from_secs(120);
+/// Base exponential cooldown after a connection or probe failure.
+const FAILURE_COOLDOWN_BASE_SECS: u64 = 15;
+/// Maximum cooldown after repeated consecutive failures.
+const FAILURE_COOLDOWN_MAX_SECS: u64 = 600;
 
 /// Configuration for server pool behavior
 #[derive(Debug, Clone)]
@@ -40,7 +45,7 @@ impl Default for PoolConfig {
             rtt_history_size: 10,
             switch_threshold_pct: 20,
             hysteresis_bonus_pct: 15,
-            probe_interval: Duration::from_secs(60),
+            probe_interval: Duration::ZERO,
             probe_timeout: Duration::from_secs(5),
             auto_switch_enabled: true,
         }
@@ -319,6 +324,27 @@ impl ServerHealth {
             None => true,
         }
     }
+
+    /// Remaining exponential cooldown duration after recent consecutive failures.
+    pub fn cooldown_remaining(&self) -> Duration {
+        if self.consecutive_failures == 0 {
+            return Duration::ZERO;
+        }
+        let exp = (self.consecutive_failures - 1).min(6);
+        let backoff_secs = FAILURE_COOLDOWN_BASE_SECS
+            .saturating_mul(1u64 << exp)
+            .min(FAILURE_COOLDOWN_MAX_SECS);
+        let elapsed = self
+            .last_disconnect_time
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        Duration::from_secs(backoff_secs).saturating_sub(elapsed)
+    }
+
+    /// True while this server is temporarily quarantined due to recent failures.
+    pub fn is_in_cooldown(&self) -> bool {
+        !self.cooldown_remaining().is_zero()
+    }
 }
 
 /// Result of a server health probe
@@ -342,10 +368,11 @@ pub struct SwitchDecision {
     pub reason: String,
 }
 
-/// Pool of tunnel servers with health tracking
+/// Pool of tunnel servers with health tracking and active `(major, fallback)` pair rotation.
 pub struct ServerPool {
     servers: Vec<ServerHealth>,
     current_index: Option<usize>,
+    fallback_index: Option<usize>,
     config: PoolConfig,
 
     // Timestamp when current server became active
@@ -353,9 +380,15 @@ pub struct ServerPool {
 }
 
 impl ServerPool {
-    /// Create a new server pool
+    /// Create a new server pool (deduplicating addresses while preserving order)
     pub fn new(addresses: Vec<String>, config: PoolConfig) -> Self {
-        let servers = addresses
+        let mut unique = Vec::with_capacity(addresses.len());
+        for addr in addresses {
+            if !unique.iter().any(|existing: &String| existing == &addr) {
+                unique.push(addr);
+            }
+        }
+        let servers = unique
             .into_iter()
             .map(|addr| ServerHealth::new(addr, config.rtt_history_size))
             .collect();
@@ -363,6 +396,7 @@ impl ServerPool {
         Self {
             servers,
             current_index: None,
+            fallback_index: None,
             config,
             current_server_start: None,
         }
@@ -383,6 +417,172 @@ impl ServerPool {
     pub fn current_server(&self) -> Option<&str> {
         self.current_index
             .map(|idx| self.servers[idx].address.as_str())
+    }
+
+    pub fn fallback_server(&self) -> Option<&str> {
+        self.fallback_index
+            .map(|idx| self.servers[idx].address.as_str())
+    }
+
+    fn pick_fallback_excluding(&mut self, major_idx: usize, extra_avoid: &[usize]) {
+        if self.servers.len() <= 1 {
+            self.fallback_index = None;
+            return;
+        }
+        let mut rng = rand::thread_rng();
+        let tier1: Vec<usize> = (0..self.servers.len())
+            .filter(|&i| {
+                i != major_idx && !self.servers[i].is_in_cooldown() && !extra_avoid.contains(&i)
+            })
+            .collect();
+        if let Some(&picked) = tier1.choose(&mut rng) {
+            self.fallback_index = Some(picked);
+            return;
+        }
+        let tier2: Vec<usize> = (0..self.servers.len())
+            .filter(|&i| i != major_idx && !self.servers[i].is_in_cooldown())
+            .collect();
+        if let Some(&picked) = tier2.choose(&mut rng) {
+            self.fallback_index = Some(picked);
+            return;
+        }
+        let mut tier3: Vec<usize> = (0..self.servers.len()).filter(|&i| i != major_idx).collect();
+        tier3.sort_by_key(|&i| self.servers[i].consecutive_failures);
+        self.fallback_index = tier3.first().copied();
+    }
+
+    /// Build a connection order starting with a random healthy `(major, fallback)` pair.
+    ///
+    /// When waking from hibernation or starting fresh, prefers servers outside the previous
+    /// active server when alternatives exist.
+    pub fn pick_initial_or_wake_order(&mut self) -> Vec<String> {
+        let n = self.servers.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            self.fallback_index = None;
+            return vec![self.servers[0].address.clone()];
+        }
+
+        let mut rng = rand::thread_rng();
+        let prev_major = self.current_index;
+
+        let mut fresh_healthy: Vec<usize> = (0..n)
+            .filter(|&i| !self.servers[i].is_in_cooldown() && Some(i) != prev_major)
+            .collect();
+        fresh_healthy.shuffle(&mut rng);
+
+        let mut prev_healthy: Vec<usize> = (0..n)
+            .filter(|&i| !self.servers[i].is_in_cooldown() && Some(i) == prev_major)
+            .collect();
+        prev_healthy.shuffle(&mut rng);
+
+        let mut cooled: Vec<usize> = (0..n)
+            .filter(|&i| self.servers[i].is_in_cooldown())
+            .collect();
+        cooled.shuffle(&mut rng);
+        cooled.sort_by_key(|&i| self.servers[i].consecutive_failures);
+
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        order.extend(fresh_healthy);
+        order.extend(prev_healthy);
+        order.extend(cooled);
+
+        self.fallback_index = order.get(1).copied();
+        order
+            .into_iter()
+            .map(|i| self.servers[i].address.clone())
+            .collect()
+    }
+
+    /// Build a failover order after an unexpected disconnect: tries `fallback` first,
+    /// then shuffled healthy alternatives, then cooling-down servers.
+    pub fn pick_failover_order(&self) -> Vec<String> {
+        let n = self.servers.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![self.servers[0].address.clone()];
+        }
+
+        let mut rng = rand::thread_rng();
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+
+        if let Some(fb) = self.fallback_index {
+            if Some(fb) != self.current_index && !self.servers[fb].is_in_cooldown() {
+                order.push(fb);
+            }
+        }
+
+        let mut others_healthy: Vec<usize> = (0..n)
+            .filter(|&i| {
+                Some(i) != self.current_index
+                    && !order.contains(&i)
+                    && !self.servers[i].is_in_cooldown()
+            })
+            .collect();
+        others_healthy.shuffle(&mut rng);
+        order.extend(others_healthy);
+
+        if let Some(cur) = self.current_index {
+            if !self.servers[cur].is_in_cooldown() && !order.contains(&cur) {
+                order.push(cur);
+            }
+        }
+
+        let mut cooled: Vec<usize> = (0..n).filter(|i| !order.contains(i)).collect();
+        cooled.shuffle(&mut rng);
+        cooled.sort_by_key(|&i| self.servers[i].consecutive_failures);
+        order.extend(cooled);
+
+        order
+            .into_iter()
+            .map(|i| self.servers[i].address.clone())
+            .collect()
+    }
+
+    /// Build candidate targets for proactive make-before-break rotation.
+    ///
+    /// Caps alternative attempts to `max_alternatives` (avoiding bursts across the whole pool)
+    /// and prefers healthy servers outside the retiring `(major, fallback)` pair, appending
+    /// the current server last so single-server or isolated deployments cycle a short connection.
+    pub fn pick_rotation_candidates(&self, max_alternatives: usize) -> Vec<String> {
+        let n = self.servers.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![self.servers[0].address.clone()];
+        }
+
+        let mut rng = rand::thread_rng();
+        let mut fresh_healthy: Vec<usize> = (0..n)
+            .filter(|&i| {
+                Some(i) != self.current_index
+                    && Some(i) != self.fallback_index
+                    && !self.servers[i].is_in_cooldown()
+            })
+            .collect();
+        fresh_healthy.shuffle(&mut rng);
+
+        let mut alts: Vec<usize> = fresh_healthy;
+        if let Some(fb) = self.fallback_index {
+            if Some(fb) != self.current_index && !self.servers[fb].is_in_cooldown() {
+                alts.push(fb);
+            }
+        }
+        alts.truncate(max_alternatives);
+
+        let mut result: Vec<String> = alts
+            .into_iter()
+            .map(|i| self.servers[i].address.clone())
+            .collect();
+        if let Some(cur) = self.current_index {
+            result.push(self.servers[cur].address.clone());
+        }
+        result
     }
 
     /// Get servers ordered from best score to worst score (useful for startup / reconnect fallback)
@@ -413,15 +613,51 @@ impl ServerPool {
         })
     }
 
-    /// Set the current active server
+    /// Set the current active server and ensure a valid fallback is selected.
     pub fn set_current(&mut self, address: &str) -> bool {
         if let Some(idx) = self.servers.iter().position(|s| s.address == address) {
             self.current_index = Some(idx);
             self.current_server_start = Some(Instant::now());
+            if self.servers.len() > 1 {
+                let need_new_fallback = match self.fallback_index {
+                    None => true,
+                    Some(fb) => fb == idx || self.servers[fb].is_in_cooldown(),
+                };
+                if need_new_fallback {
+                    self.pick_fallback_excluding(idx, &[]);
+                }
+            } else {
+                self.fallback_index = None;
+            }
             debug!(
-                "Active server: {} (score: {:.3})",
+                "Active server: {} (fallback: {:?}, score: {:.3})",
                 address,
+                self.fallback_server(),
                 self.servers[idx].score()
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Activate a rotated server as the new `major` and select a fresh `fallback` avoiding
+    /// the retiring `(major, fallback)` pair whenever possible.
+    pub fn activate_rotated(&mut self, new_major_addr: &str) -> bool {
+        if let Some(idx) = self.servers.iter().position(|s| s.address == new_major_addr) {
+            let mut old_pair = Vec::with_capacity(2);
+            if let Some(prev_cur) = self.current_index {
+                old_pair.push(prev_cur);
+            }
+            if let Some(prev_fb) = self.fallback_index {
+                old_pair.push(prev_fb);
+            }
+            self.current_index = Some(idx);
+            self.current_server_start = Some(Instant::now());
+            self.pick_fallback_excluding(idx, &old_pair);
+            debug!(
+                "Rotated active pair -> major: {}, fallback: {:?}",
+                new_major_addr,
+                self.fallback_server()
             );
             return true;
         }
@@ -541,6 +777,51 @@ impl ServerPool {
         let current_raw_score = current.score();
         let current_stalled = current.is_stalled();
 
+        // Urgent failover: if current server is stalled (missed pongs), switch immediately
+        // to the healthy fallback (even if unprobed in zero-probing mode) or any healthy standby.
+        if current_stalled {
+            let fallback_candidate = self.fallback_index.filter(|&fb_idx| {
+                fb_idx != current_idx
+                    && self.servers[fb_idx].consecutive_failures == 0
+                    && !self.servers[fb_idx].is_in_cooldown()
+            });
+            let chosen_idx = fallback_candidate.or_else(|| {
+                self.servers
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, s)| {
+                        *idx != current_idx
+                            && s.consecutive_failures == 0
+                            && !s.is_in_cooldown()
+                    })
+                    .max_by(|(_, a), (_, b)| {
+                        a.score()
+                            .partial_cmp(&b.score())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(idx, _)| idx)
+            });
+
+            if let Some(best_idx) = chosen_idx {
+                let best = &self.servers[best_idx];
+                let best_score = best.score();
+                if best_score > current_raw_score || !best.has_samples() {
+                    return Some(SwitchDecision {
+                        should_switch: true,
+                        urgent: true,
+                        new_server: best.address.clone(),
+                        current_score: current_raw_score,
+                        new_score: best_score,
+                        reason: format!(
+                            "Current server stalled (missed_pongs={}); failing over to {} (score {:.3} vs {:.3})",
+                            current.missed_pongs, best.address, best_score, current_raw_score
+                        ),
+                    });
+                }
+            }
+            return None;
+        }
+
         // Only consider standby candidates that have been probed/measured and aren't currently failing
         let best_alternative = self
             .servers
@@ -557,22 +838,6 @@ impl ServerPool {
 
         let (_best_idx, best) = best_alternative?;
         let best_score = best.score();
-
-        // Urgent failover: if current server is stalled (missed pongs), switch immediately
-        // to any healthy standby with a better score.
-        if current_stalled && best_score > current_raw_score {
-            return Some(SwitchDecision {
-                should_switch: true,
-                urgent: true,
-                new_server: best.address.clone(),
-                current_score: current_raw_score,
-                new_score: best_score,
-                reason: format!(
-                    "Current server stalled (missed_pongs={}); failing over to {} (score {:.3} vs {:.3})",
-                    current.missed_pongs, best.address, best_score, current_raw_score
-                ),
-            });
-        }
 
         // Apply hysteresis bonus only during the post-switch cooldown to avoid flapping,
         // rather than compounding it permanently on top of switch_threshold_pct.
@@ -615,16 +880,25 @@ impl ServerPool {
         None
     }
 
-    /// Get inactive servers that need probing
+    /// Get the inactive fallback server if probing is enabled and it is due for a probe.
+    ///
+    /// Returns an empty list when `probe_interval` is zero (zero background probing mode).
     pub fn servers_needing_probe(&self) -> Vec<String> {
-        self.servers
-            .iter()
-            .enumerate()
-            .filter(|(idx, server)| {
-                self.current_index != Some(*idx) && server.needs_probe(self.config.probe_interval)
-            })
-            .map(|(_, server)| server.address.clone())
-            .collect()
+        if self.config.probe_interval.is_zero() {
+            return Vec::new();
+        }
+        let Some(fb_idx) = self.fallback_index else {
+            return Vec::new();
+        };
+        if self.current_index == Some(fb_idx) {
+            return Vec::new();
+        }
+        let server = &self.servers[fb_idx];
+        if server.needs_probe(self.config.probe_interval) {
+            vec![server.address.clone()]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Get pool statistics for telemetry
@@ -799,6 +1073,92 @@ mod tests {
             error: Some("timeout".to_string()),
         });
 
+        assert!(pool.should_switch().is_none());
+    }
+
+    #[test]
+    fn test_zero_probing_default_and_fallback_only_when_enabled() {
+        let addrs: Vec<String> = (1..=6).map(|i| format!("s{}.example", i)).collect();
+        let mut pool = ServerPool::new(addrs, PoolConfig::default());
+        pool.set_current("s1.example");
+        assert!(pool.fallback_server().is_some());
+        assert_ne!(pool.fallback_server(), Some("s1.example"));
+        assert!(
+            pool.servers_needing_probe().is_empty(),
+            "zero background probing must be default"
+        );
+
+        let probing_cfg = PoolConfig {
+            probe_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let addrs2: Vec<String> = (1..=6).map(|i| format!("s{}.example", i)).collect();
+        let mut pool2 = ServerPool::new(addrs2, probing_cfg);
+        pool2.set_current("s1.example");
+        let to_probe = pool2.servers_needing_probe();
+        assert_eq!(to_probe.len(), 1, "only fallback server should be probed");
+        assert_eq!(Some(to_probe[0].as_str()), pool2.fallback_server());
+    }
+
+    #[test]
+    fn test_pair_rotation_prefers_fresh_servers_and_caps_alternatives() {
+        let addrs: Vec<String> = (1..=6).map(|i| format!("s{}.example", i)).collect();
+        let mut pool = ServerPool::new(addrs, PoolConfig::default());
+        let wake = pool.pick_initial_or_wake_order();
+        assert_eq!(wake.len(), 6);
+        let old_major = wake[0].clone();
+        pool.set_current(&old_major);
+        let old_fallback = pool.fallback_server().unwrap().to_string();
+
+        let rot = pool.pick_rotation_candidates(2);
+        // Up to 2 fresh alternatives + current server appended last
+        assert_eq!(rot.len(), 3);
+        assert_eq!(rot.last().map(|s| s.as_str()), Some(old_major.as_str()));
+        assert_ne!(rot[0], old_major);
+        assert_ne!(rot[0], old_fallback);
+        assert_ne!(rot[1], old_major);
+        assert_ne!(rot[1], old_fallback);
+
+        let new_major = rot[0].clone();
+        assert!(pool.activate_rotated(&new_major));
+        let new_fb = pool.fallback_server().unwrap().to_string();
+        assert_ne!(new_fb, old_major);
+        assert_ne!(new_fb, old_fallback);
+        assert_ne!(new_fb, new_major);
+    }
+
+    #[test]
+    fn test_single_server_rotation_returns_self() {
+        let mut pool = ServerPool::new(vec!["solo.example".to_string()], PoolConfig::default());
+        pool.set_current("solo.example");
+        assert!(pool.fallback_server().is_none());
+        assert_eq!(pool.pick_rotation_candidates(2), vec!["solo.example".to_string()]);
+    }
+
+    #[test]
+    fn test_urgent_stall_failover_uses_unprobed_fallback_and_skips_failed() {
+        let mut pool = ServerPool::new(
+            vec!["major.example".to_string(), "fallback.example".to_string()],
+            PoolConfig::default(),
+        );
+        pool.record_connect("major.example", 80);
+        pool.set_current("major.example");
+        pool.record_rtt("major.example", 40);
+        assert_eq!(pool.fallback_server(), Some("fallback.example"));
+
+        // Unprobed fallback is NOT used when healthy
+        assert!(pool.should_switch().is_none());
+
+        // When major stalls, unprobed healthy fallback takes over immediately
+        pool.record_missed_pong("major.example");
+        let decision = pool
+            .should_switch()
+            .expect("stalled major should fail over to unprobed fallback");
+        assert_eq!(decision.new_server, "fallback.example");
+        assert!(decision.urgent);
+
+        // If fallback recently failed (in cooldown), do not select it
+        pool.record_failure("fallback.example");
         assert!(pool.should_switch().is_none());
     }
 }

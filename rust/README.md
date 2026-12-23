@@ -65,8 +65,9 @@ Compiled binaries:
 | :--- | :--- | :--- |
 | `-i, --interface <IP>` | `127.0.0.1` | Local interface to listen for app connections |
 | `-l, --listen <PORT>` | `8080` | Local port to listen for app connections |
-| `<SERVER>` | *(required)* | Remote `tunserver` host |
-| `-r, --remote-port <PORT>` | `8080` | Remote `tunserver` port |
+| `<SERVER>` | *(or use `-s`)* | Remote `tunserver` host (supports `host:port`) |
+| `-s, --servers <ADDR>` | *(none)* | Multiple server addresses (comma-separated or repeated flag; supports `host:port`) |
+| `-r, --remote-port <PORT>` | `8080` | Default remote `tunserver` port |
 | `-n, --min-rate <RATE>` | `0` | Guaranteed minimum stream rate (`0` = disabled; e.g. `512`, `10k`, `1m`) |
 | `--noise-file <PATH>` | *(random)* | File to stream cyclically as dummy noise |
 | `-e, --echo` | `false` | Request server to echo dummy noise back (default: server drops noise) |
@@ -77,11 +78,28 @@ Compiled binaries:
 | `--tls-fingerprint <HEX>` | *(none)* | Pin server TLS certificate by SHA-256 hex fingerprint |
 | `--tls-insecure` | `false` | Skip TLS certificate verification (still encrypts + runs SSH key auth) |
 | `--ws-path <PATH>` | *(none)* | Connect over WebSocket on this HTTP path (e.g. `/ws`) |
-| `--keepalive <SECS>` | `20` | Keepalive ping interval in seconds (`0` to disable) |
+| `--keepalive <SECS>` | `20` | Keepalive ping interval in seconds (`0` to disable; intervals are jittered) |
+| `--probe-interval <SECS>` | `0` | Background probe interval for fallback server (`0` = zero background probing) |
+| `--rotate-min <SECS>` | `300` | Min tunnel lifetime before idle short-connection rotation (`0` to disable) |
+| `--rotate-max <SECS>` | `900` | Max soft tunnel lifetime for randomized rotation window |
+| `--idle-grace <SECS>` | `12` | Seconds without real user `Data` traffic before idle (rotation & noise pause) |
+| `--hibernate-idle <SECS>` | `300` | Seconds of continuous idle before closing tunnel until next local connection (`0` to disable) |
 | `--no-reconnect` | `false` | Exit instead of auto-reconnecting when the tunnel drops |
 | `--tsdb-url <URL>` | *(none)* | Optional TSDB URL (e.g. `https://tsdb.zoomphant.com`) for metrics & logs |
 | `--tsdb-token <TOKEN>` | *(none)* | Bearer token for TSDB `/api/v1/push` |
 | `--tsdb-interval <SECS>` | `15` | Metrics push interval in seconds |
+
+---
+
+## Anti-Detection Connection Lifecycle
+
+To avoid long-lived static tunnels and synchronized multi-server probing:
+
+* **Random Active Pair (`major` + `fallback`)**: In multi-server mode, `tunclient` randomly chooses a pair of candidates (`major` + `fallback`) while leaving all other candidates untouched.
+* **Zero Background Probing (`--probe-interval 0`, default)**: Only `major` is connected; `fallback` stays dark until failover or rotation. Setting `--probe-interval <SECS>` probes only the single `fallback` server.
+* **Short-Connection Rotation (`--rotate-min 300 --rotate-max 900`)**: Each tunnel gets a randomized soft TTL (`5–15 min` by default) and hard TTL (`15–25 min`). Once real user `Data` traffic goes idle for `--idle-grace` seconds (or the hard TTL hits), `tunclient` opens a new connection (preferring servers outside the retiring pair, or cycling the same server in single-server mode), atomically swaps new traffic onto it, drains existing streams, and gracefully closes the old connection.
+* **Idle Noise Pause & Jittered Keepalives**: `-n` cover noise automatically pauses when there are no active streams and real `Data` traffic has been idle for `--idle-grace` seconds. Keepalive pings are jittered (`0.7×–1.2×`).
+* **Deep-Idle Hibernation (`--hibernate-idle 300`)**: When continuously idle for 5 minutes (default), the tunnel closes cleanly for zero overnight footprint. Incoming local connections automatically wake the client and wait seamlessly while a fresh random pair connects.
 
 ---
 
